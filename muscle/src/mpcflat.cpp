@@ -1,6 +1,8 @@
 #include <cmath>
 #include <cstring>
 #include "gpu/consistency.h"
+#include "gpu/exact_posterior.h"
+#include "avxpair.h"
 #include "gpu/dispatch.h"
 #include "gpu/backend_registry.h"
 // Modified 2026-10-08: MUSCLE GPU backend integration; see ../../NOTICE.md (GPLv3).
@@ -14,6 +16,7 @@
 void MPCFlat::Clear()
 	{
 	m_MyInputSeqs = 0;
+	m_UniqueSeqs.Clear();
 	if (m_MSA != 0)
 		delete m_MSA;
 	m_MSA = 0;
@@ -23,7 +26,6 @@ void MPCFlat::Clear()
 	m_GuideTree.Clear();
 	m_DistMx.clear();
 	m_Pairs.clear();
-	m_PairToIndex.clear();
 	m_JoinIndexes1.clear();
 	m_JoinIndexes2.clear();
 	m_Weights.clear();
@@ -66,14 +68,11 @@ const byte *MPCFlat::GetBytePtr(uint SeqIndex) const
 
 uint MPCFlat::GetPairIndex(uint SMI1, uint SMI2) const
 	{
-	//asserta(SMI1 > SMI2);
-	//uint PairIndex = SMI2 + (SMI1*(SMI1 - 1))/2;
-	asserta(SMI1 < SMI2);
-	const pair<uint, uint> Pair(SMI1, SMI2);
-	map<pair<uint, uint>, uint>::const_iterator p = m_PairToIndex.find(Pair);
-	asserta(p != m_PairToIndex.end());
-	uint PairIndex = p->second;
-	return PairIndex;
+	const uint n = GetSeqCount();
+	asserta(SMI1 < SMI2 && SMI2 < n);
+	const uint64 index = uint64(SMI1)*(2ull*n-SMI1-1)/2 + SMI2-SMI1-1;
+	asserta(index < m_Pairs.size());
+	return uint(index);
 	}
 
 const pair<uint, uint> &MPCFlat::GetPair(uint PairIndex) const
@@ -148,22 +147,13 @@ void MPCFlat::InitPairs()
 	{
 	const uint SeqCount = GetSeqCount();
 	m_Pairs.clear();
-	m_PairToIndex.clear();
-	uint PairIndex = 0;
-	for (uint SeqIndex1 = 0; SeqIndex1 < SeqCount; ++SeqIndex1)
-		for (uint SeqIndex2 = SeqIndex1 + 1; SeqIndex2 < SeqCount; ++SeqIndex2)
-			{
-			const pair<uint, uint> Pair(SeqIndex1, SeqIndex2);
-			m_Pairs.push_back(Pair);
-			assert(m_PairToIndex.find(Pair) == m_PairToIndex.end());
-			m_PairToIndex[Pair] = PairIndex;
-			uint PairIndex2 = GetPairIndex(SeqIndex1, SeqIndex2);
-			asserta(PairIndex2 == PairIndex);
-			++PairIndex;
-			}
-	uint PairCount = (SeqCount * (SeqCount - 1)) / 2;
-	uint PairCount2 = SIZE(m_Pairs);
-	asserta(PairCount == PairCount2);
+	const uint64 pairs = uint64(SeqCount)*(SeqCount-1)/2;
+	if (pairs > INT_MAX)
+		Die("Too many pairs for the alignment backend");
+	m_Pairs.reserve(size_t(pairs));
+	for (uint x = 0; x < SeqCount; ++x)
+		for (uint y = x+1; y < SeqCount; ++y)
+			m_Pairs.emplace_back(x, y);
 	}
 
 void MPCFlat::InitDistMx()
@@ -276,6 +266,12 @@ void MPCFlat::CalcJoinOrder()
 	ValidateJoinOrder(m_JoinIndexes1, m_JoinIndexes2);
 	}
 
+bool MPCFlat::UseExactProteinPath() const
+	{
+	return optset_align && !optset_super5 && !optset_super4 &&
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded;
+	}
+
 void MPCFlat::CalcPosteriors()
 	{
 #if 0//TRACE
@@ -306,16 +302,14 @@ void MPCFlat::CalcPosteriors()
 
 	// T03/T06: an explicitly requested backend (or the -cpu_batch regression
 	// switch) computes all pairs through the batch interface and commits them
-	// here, in original pair order.  For the default `-backend cpu` and for
-	// `auto` (== cpu until T07) this returns false immediately and the original
-	// loop below runs unchanged.
+	// here, in original pair order. Native CPU dispatch continues below.
 	{
 	std::string BackendReason;
 	if (muscle_gpu::RunPairBackendPosteriors(*this, BackendReason))
 		return;
 	}
 
-	// T01: one wall-clock record for the R0 CPU loop.  The scope is a no-op when
+	// One wall-clock record for the CPU loop.  The scope is a no-op when
 	// -stage_trace was not given, and it never adds per-cell instrumentation.
 	muscle_gpu::StageTrace::Scope CpuLoopScope("calc_posteriors.cpu_loop", "cpu");
 	{
@@ -330,6 +324,61 @@ void MPCFlat::CalcPosteriors()
 
 	unsigned ThreadCount = GetRequestedThreadCount();
 	uint PairCounter = 0;
+	if (UseExactProteinPath())
+		{
+		// Keep the original five-state recurrences. Only the workspaces
+		// and the score/CSR consumer change. No shared allocator in DP.
+#pragma omp parallel num_threads(ThreadCount)
+			{
+			vector<float> fwd, bwd;
+#ifdef MUSCLE_AVX2_PAIRS
+			DiagonalPair dp;
+			const bool avx = __builtin_cpu_supports("avx2");
+#endif
+			muscle_gpu::PosteriorWorkspace scratch;
+			muscle_gpu::SparsePosterior sparse;
+#pragma omp for schedule(dynamic, 4)
+			for (int k = 0; k < int(PairCount); ++k)
+				{
+				const auto &pr = m_Pairs[k];
+				const uint x = pr.first, y = pr.second;
+				const uint lx = GetSeqLength(x), ly = GetSeqLength(y);
+				if (!lx || !ly || double(lx)*ly*5 + 100 > double(INT_MAX))
+					Die("Invalid HMM dimensions %u, %u", lx, ly);
+				const byte *sx = GetBytePtr(x), *sy = GetBytePtr(y);
+				float ea;
+#ifdef MUSCLE_AVX2_PAIRS
+				if (avx && lx >= 8 && ly >= 8)
+					{
+					dp.Compute(sx, lx, sy, ly);
+					ea = scratch.FromDiagonals(dp.match.data(), dp.base.data(), lx, ly, sparse);
+					}
+				else
+#endif
+					{
+					const size_t count = size_t(HMMSTATE_COUNT)*(lx+1)*(ly+1);
+					if (fwd.size() < count)
+						{
+						fwd.resize(count);
+						bwd.resize(count);
+						}
+					CalcFwdFlat(sx, lx, sy, ly, fwd.data());
+					CalcBwdFlat(sx, lx, sy, ly, bwd.data());
+					const float z = CalcTotalProbFlat(fwd.data(), bwd.data(), lx, ly);
+					ea = scratch.FromPlanes(fwd.data(), bwd.data(), z, lx, ly, sparse);
+					}
+				auto &mx = GetSparsePost(k);
+				sparse.Store(mx, lx, ly);
+				mx.m_X = sx;
+				mx.m_Y = sy;
+				m_DistMx[x][y] = m_DistMx[y][x] = ea;
+				Lock();
+				ProgressStep(PairCounter++, PairCount, "Calc posteriors");
+				Unlock();
+				}
+			}
+		return;
+		}
 #pragma omp parallel for num_threads(ThreadCount)
 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
 		{
@@ -424,7 +473,7 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 	m_D.Run(*OriginalInputSeqs);
 	m_D.Validate();
 	
-	MultiSequence *UniqueSeqs = new MultiSequence;
+	MultiSequence *UniqueSeqs = &m_UniqueSeqs;
 	m_D.GetUniqueSeqs(*UniqueSeqs);
 
 	const uint SeqCount = UniqueSeqs->GetSeqCount();
@@ -438,7 +487,10 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 	m_D.GetRepLabelToDupeLabels(RepSeqLabelToDupeLabels);
 	const uint DupeCount = SIZE(RepSeqLabelToDupeLabels);
 
-	const uint PairCount = (SeqCount*(SeqCount-1))/2;
+	const uint64 pairCount64 = uint64(SeqCount)*(SeqCount-1)/2;
+	if (pairCount64 > INT_MAX)
+		Die("Too many pairs for the alignment backend");
+	const uint PairCount = uint(pairCount64);
 	AllocPairCount(PairCount);
 
 	InitSeqs(UniqueSeqs);
@@ -447,22 +499,20 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 	CalcPosteriors();
 	CalcGuideTree();
 
+	// The previous implementation discarded all tree weights after
+	// checking their sum. Retain the diagnostic in debug builds.
+#ifndef NDEBUG
 	m_CW.Run(*m_MyInputSeqs, m_GuideTree, m_Weights);
 	asserta(SIZE(m_Weights) == SeqCount);
 	double Sum = 0;
-	for (uint i = 0; i < SeqCount; ++i)
-		{
-		float w = m_Weights[i]*SeqCount;
-		m_Weights[i] = w;
-		Sum += w;
-		m_Weights[i] = 1.0f;//@@@@@@@@@ TODO
-		}
+	for (float w : m_Weights) Sum += w*SeqCount;
 	asserta(feq(Sum, SeqCount));
+#endif
+	m_Weights.assign(SeqCount, 1.0f);
 
 	Consistency();
 	CalcJoinOrder();
-	if (optset_align && !optset_super5 && optset_backend && opt_backend == "gpu" &&
-	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
+	if (UseExactProteinPath())
 		{
 		muscle_gpu::StageTrace::Scope trace("profile.reverse_index", "cpu");
 		PrepareReverseRows(*this);

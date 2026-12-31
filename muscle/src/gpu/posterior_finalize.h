@@ -31,6 +31,10 @@ void FinalizePostFromQ(const float *q, uint32_t lx, uint32_t ly,
 // Uses the real MUSCLE routine (zero gap penalty DP, Best3 tie order B>X>Y).
 float ComputeEaFromPost(const float *post, uint32_t lx, uint32_t ly);
 
+void FinalizeSelectedBatch(const std::vector<PairJob> &jobs, const SelectedView &view,
+                           const std::vector<size_t> &offsets,
+                           std::vector<PairResult> &results, unsigned workers, bool verify);
+
 // Independent host work per pair. Only the coordinator touches CUDA.
 void FinalizeBatch(const std::vector<PairJob> &jobs, const float *q,
                    const std::vector<size_t> &offsets, float threshold,

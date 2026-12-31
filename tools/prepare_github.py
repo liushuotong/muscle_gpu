@@ -24,6 +24,10 @@ excluded = {'.git', '.DS_Store', '__pycache__', 'build', '.tools', 'lit'}
 for name in ('muscle', 'docs', '.github', 'tools'):
     for source in sorted((root / name).rglob('*')):
         relative = source.relative_to(root)
+        # A public checkout already has a manifest. Rebuild it from the
+        # staged files so it never includes the digest of its predecessor.
+        if relative == Path('docs/release_tree.json'):
+            continue
         if not source.is_file() or any(p in excluded for p in relative.parts):
             continue
         if source.suffix.lower() in ('.pdf', '.pyc'):

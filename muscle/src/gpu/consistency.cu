@@ -8,8 +8,9 @@ namespace muscle_gpu {
 namespace {
 // A row is a residue of one protein. bounds[z*stride + residue]
 // describes its sorted neighbors in sequence z. Edges [0, nnz) follow
-// the host matrices and [nnz, 2*nnz) hold their transposes. cells[p]
-// stores both endpoint rows and the position of the reverse edge.
+// the host matrices and [nnz, 2*nnz) hold their transposes. Store global
+// residue ids in both directed edges. Their column fields already give
+// both endpoints, so the only extra per-edge index is the reverse slot.
 using U = uint32_t;
 struct Edge {
     float value;
@@ -23,7 +24,7 @@ static_assert(sizeof(Edge) == 8, "MUSCLE sparse element layout");
 // One independent transpose per pair. Build columns in increasing row order.
 // The original CSR and the transpose refer to the same posterior values.
 __global__ void makeIndex(const Block *blocks, U count, U stride, U nnz, const U *rows, Edge *edges,
-                          uint2 *bounds, uint3 *cells) {
+                          uint2 *bounds, U *reverseSlot) {
     const U id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count)
         return;
@@ -47,8 +48,9 @@ __global__ void makeIndex(const Block *blocks, U count, U stride, U nnz, const U
         for (U p = first; p < end; ++p) {
             const Edge e = edges[p];
             const U reverse = yx[e.col].y++;
-            edges[reverse] = {e.value, i};
-            cells[p] = make_uint3(b.from_x + i, b.from_y + e.col, reverse);
+            edges[reverse] = {e.value, b.from_x + i};
+            edges[p].col = b.from_y + e.col;
+            reverseSlot[p] = reverse;
         }
     }
 }
@@ -57,16 +59,17 @@ __global__ void makeIndex(const Block *blocks, U count, U stride, U nnz, const U
 // visits third sequences in increasing order and then increasing residue
 // order. Sorted row intersection gives the same subsequence of products.
 // Rows from a sequence to itself are empty. No parallel float reduction.
-__global__ void relax(const uint3 *cells, const uint2 *bounds, const Edge *edges, U n, U stride, U nnz,
+__global__ void relax(const U *reverseSlot, const uint2 *bounds, const Edge *edges, U n, U stride, U nnz,
                       float *scores) {
     const U p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= nnz)
         return;
-    const uint3 c = cells[p];
+    const U xRow = edges[reverseSlot[p]].col;
+    const U yRow = edges[p].col;
     float sum = edges[p].value * 2.0f;
     for (U z = 0; z < n; ++z) {
-        const uint2 a = bounds[size_t(z) * stride + c.x];
-        const uint2 b = bounds[size_t(z) * stride + c.y];
+        const uint2 a = bounds[size_t(z) * stride + xRow];
+        const uint2 b = bounds[size_t(z) * stride + yRow];
         U i = a.x, j = b.x;
         while (i < a.y && j < b.y) {
             const Edge x = edges[i], y = edges[j];
@@ -79,12 +82,12 @@ __global__ void relax(const uint3 *cells, const uint2 *bounds, const Edge *edges
     scores[p] = __fdiv_rn(sum, float(n));
 }
 
-__global__ void publish(const uint3 *cells, Edge *edges, U nnz, const float *scores) {
+__global__ void publish(const U *reverseSlot, Edge *edges, U nnz, const float *scores) {
     U p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p < nnz) {
         const float v = scores[p];
         edges[p].value = v;
-        edges[cells[p].z].value = v;
+        edges[reverseSlot[p]].value = v;
     }
 }
 struct Buffer {
@@ -126,7 +129,7 @@ ConsistencyResult DeviceConsistency(const std::vector<SparsePairView> &pairs, un
     }
     const size_t stride = prefix[n];
     const size_t bs = pairs.size() * sizeof(Block), rs = nr * sizeof(U);
-    const size_t es = nnz * sizeof(Edge), cs = nnz * sizeof(uint3), ts = n * stride * sizeof(uint2);
+    const size_t es = nnz * sizeof(Edge), cs = nnz * sizeof(U), ts = n * stride * sizeof(uint2);
     const size_t total = bs + rs + es * 2 + cs + ts + nnz * sizeof(float) + 256;
     if (total > budget) {
         why = "sparse graph exceeds device budget";
@@ -158,7 +161,7 @@ ConsistencyResult DeviceConsistency(const std::vector<SparsePairView> &pairs, un
     auto dBlocks = reinterpret_cast<Block *>(take(bs));
     auto dRows = reinterpret_cast<U *>(take(rs));
     auto dEdges = reinterpret_cast<Edge *>(take(2 * es));
-    auto dCells = reinterpret_cast<uint3 *>(take(cs));
+    auto dReverse = reinterpret_cast<U *>(take(cs));
     auto dBounds = reinterpret_cast<uint2 *>(take(ts));
     auto dOut = reinterpret_cast<float *>(take(nnz * sizeof(float)));
     std::vector<Block> blocks;
@@ -194,15 +197,15 @@ ConsistencyResult DeviceConsistency(const std::vector<SparsePairView> &pairs, un
     // before allocating the final result. Kernels share the same stream.
     std::vector<U>().swap(rows);
     makeIndex<<<(pairs.size() + 127) / 128, 128>>>(dBlocks, U(pairs.size()), U(stride), U(nnz), dRows,
-                                                   dEdges, dBounds, dCells);
+                                                   dEdges, dBounds, dReverse);
     if (!check(cudaGetLastError()))
         return Result::Failed;
     for (U iter = 0; iter < rounds; ++iter) {
-        relax<<<(nnz + 127) / 128, 128>>>(dCells, dBounds, dEdges, n, U(stride), U(nnz), dOut);
+        relax<<<(nnz + 127) / 128, 128>>>(dReverse, dBounds, dEdges, n, U(stride), U(nnz), dOut);
         if (!check(cudaGetLastError()))
             return Result::Failed;
         if (iter + 1 < rounds) {
-            publish<<<(nnz + 127) / 128, 128>>>(dCells, dEdges, U(nnz), dOut);
+            publish<<<(nnz + 127) / 128, 128>>>(dReverse, dEdges, U(nnz), dOut);
             if (!check(cudaGetLastError()))
                 return Result::Failed;
         }

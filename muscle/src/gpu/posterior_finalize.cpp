@@ -59,7 +59,7 @@ void FinalizeBatch(const std::vector<PairJob> &jobs, const float *q,
                    std::vector<PairResult> &results, unsigned workers) {
     const int count = int(jobs.size());
     if (!count) return;
-    const unsigned threads = std::min(workers, unsigned(count));
+    const unsigned threads = std::max(1u, std::min(workers, unsigned(count)));
 #pragma omp parallel num_threads(threads) if(threads > 1)
     {
         std::vector<float> rows;
@@ -71,6 +71,40 @@ void FinalizeBatch(const std::vector<PairJob> &jobs, const float *q,
             rows.resize(size_t(job.len_y) + 1); // CalcAlnScoreFlat uses one row
             const float score = CalcAlnScoreFlat(r.post.data(), job.len_x, job.len_y, rows.data());
             r.ea = score / float(std::min(job.len_x, job.len_y));
+        }
+    }
+}
+
+void FinalizeSelectedBatch(const std::vector<PairJob> &jobs, const SelectedView &view,
+                           const std::vector<size_t> &offsets,
+                           std::vector<PairResult> &results, unsigned workers, bool verify) {
+    const int count = int(jobs.size());
+    const unsigned threads = std::max(1u, std::min(workers, unsigned(count)));
+#pragma omp parallel num_threads(threads) if(threads > 1)
+    {
+        PosteriorWorkspace scratch;
+#pragma omp for schedule(static)
+        for (int k = 0; k < count; ++k) {
+            auto &r = results[k];
+            const auto &job = jobs[k];
+            const float score = scratch.FromSelected(view, offsets[k], job.len_x, job.len_y, r.sparse);
+            if (verify) {
+                // Compare to the original dense host calculation on the same GPU Q.
+                asserta(!memcmp(&score, &r.ea, sizeof(score)));
+                size_t p = 0;
+                for (uint32_t i = 0; i < job.len_x; ++i) {
+                    asserta(r.sparse.offsets[i] == p);
+                    for (uint32_t j = 0; j < job.len_y; ++j) {
+                        const float ref = r.post[size_t(i)*job.len_y+j];
+                        if (ref < MIN_SPARSE_PROB) continue;
+                        asserta(p < r.sparse.entries.size());
+                        const auto &e = r.sparse.entries[p++];
+                        asserta(e.col == j && !memcmp(&ref, &e.value, sizeof(ref)));
+                    }
+                }
+                asserta(p == r.sparse.entries.size() && p == r.sparse.offsets.back());
+            }
+            r.ea = score;
         }
     }
 }
@@ -101,11 +135,11 @@ bool ComparePairOutputs(const float *q_candidate, const float *q_reference,
         for (size_t k = 0; k < cells; ++k) {
             const float a = q_candidate[k];
             const float b = q_reference[k];
-            if (!IsFinite(a)) {
+            if (!IsFinite(a) || !IsFinite(b)) {
                 ++report.q_nan_inf;
                 if (report.reason.empty()) {
                     char buf[256];
-                    snprintf(buf, sizeof(buf), "q candidate NaN/Inf at cell %zu (ref %.9g)",
+                    snprintf(buf, sizeof(buf), "q pair NaN/Inf at cell %zu (ref %.9g)",
                              k, b);
                     report.reason = buf;
                 }
@@ -130,11 +164,11 @@ bool ComparePairOutputs(const float *q_candidate, const float *q_reference,
     for (size_t k = 0; k < cells; ++k) {
         const float a = post_candidate[k];
         const float b = post_reference[k];
-        if (!IsFinite(a)) {
+        if (!IsFinite(a) || !IsFinite(b)) {
             ++report.post_nan_inf;
             if (report.reason.empty()) {
                 char buf[256];
-                snprintf(buf, sizeof(buf), "post candidate NaN/Inf at cell %zu", k);
+                snprintf(buf, sizeof(buf), "post pair NaN/Inf at cell %zu", k);
                 report.reason = buf;
             }
             continue;

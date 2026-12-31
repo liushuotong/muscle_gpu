@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "muscle.h"
+#include "avxpair.h"
 #include "gpu/backend_registry.h"
 #include "gpu/batch_scheduler.h"
 #include "gpu/dispatch.h"
@@ -546,6 +547,95 @@ void TestCommitContract() {
     }
 }
 
+#ifdef MUSCLE_AVX2_PAIRS
+void TestVectorPosteriors() {
+    if (!__builtin_cpu_supports("avx2")) return;
+    DiagonalPair dp;
+    PosteriorWorkspace scratch;
+    SparsePosterior sparse;
+    uint32_t seed = 97;
+    auto sequence = [&](unsigned len) {
+        std::string str;
+        for (unsigned k=0;k<len;++k) {
+            seed=seed*1664525u+1013904223u;
+            str += "ACDEFGHIKLMNPQRSTVWYZXB"[(seed>>8)%23];
+        }
+        return str;
+    };
+    bool equal = true;
+    for (unsigned m : {1,2,7,8,9,15,16,19,33,85,145}) {
+        for (unsigned n : {1,2,7,8,9,16,24,31,32,33,129}) {
+            const std::string x = sequence(m), y = sequence(n);
+            const auto *a = reinterpret_cast<const byte *>(x.data());
+            const auto *b = reinterpret_cast<const byte *>(y.data());
+            ReferencePairOutput ref;
+            std::string err;
+            if (!RunReferencePair(a,m,b,n,false,true,ref,err)) {
+                Check(false, err);
+                return;
+            }
+            dp.Compute(a,m,b,n);
+            for (unsigned i=1;i<=m;++i)
+                for (unsigned j=1;j<=n;++j)
+                    equal &= !memcmp(&dp.match[dp.base[i+j]+i], &ref.q[(i-1)*n+j-1], sizeof(float));
+            const float ea = scratch.FromDiagonals(dp.match.data(),dp.base.data(),m,n,sparse);
+            equal &= !memcmp(&ea,&ref.ea,sizeof(float));
+        }
+    }
+    Check(equal, "AVX2 wavefront Q and EA match scalar reference bitwise on 121 length pairs");
+}
+
+void TestVectorConsistency() {
+    if (!__builtin_cpu_supports("avx2")) return;
+    MultiSequence ms;
+    std::vector<std::string> names, seqs;
+    for (unsigned i : {3,7,8,12,23,31,33,47}) {
+        names.push_back("row"+std::to_string(i));
+        seqs.push_back(std::string(i,'M'));
+    }
+    ms.FromStrings(names,seqs);
+    MPCFlat old, current;
+    for (auto obj : {&old,&current}) {
+        obj->InitSeqs(&ms);
+        obj->InitPairs();
+        obj->AllocPairCount(unsigned(obj->m_Pairs.size()));
+        obj->m_Weights.assign(names.size(),1);
+    }
+    uint32_t state = 13;
+    for (unsigned k=0;k<old.m_Pairs.size();++k) {
+        const auto pair = old.GetPair(k);
+        const uint x=old.GetSeqLength(pair.first), y=old.GetSeqLength(pair.second);
+        std::vector<float> dense(size_t(x)*y);
+        for (auto &v : dense) {
+            state=state*1664525u+1013904223u;
+            if (k && (state>>24) < 90) v=float((state>>10)%999+1)/1000;
+        }
+        for (auto obj : {&old,&current})
+            obj->GetSparsePost(k).FromPost(dense.data(),x,y);
+    }
+    const bool saved=optset_align;
+    optset_align=true;
+    bool same=true;
+    for (unsigned iter=0;iter<3;++iter) {
+        for (unsigned k=0;k<old.m_Pairs.size();++k)
+            old.ConsPair(k);
+        std::swap(old.m_ptrSparsePosts,old.m_ptrUpdatedSparsePosts);
+        current.ConsIter(iter);
+        for (unsigned k=0;k<old.m_Pairs.size();++k) {
+            auto &expected=old.GetSparsePost(k);
+            const auto &observed=current.GetSparsePost(k);
+            expected.m_VecSize=expected.m_Offsets[expected.m_LX];
+            same &= expected.m_VecSize==observed.m_VecSize &&
+                    !memcmp(expected.m_Offsets,observed.m_Offsets,4*(expected.m_LX+1)) &&
+                    (!expected.m_VecSize || !memcmp(expected.m_ValueVec,observed.m_ValueVec,
+                                                    8*expected.m_VecSize));
+        }
+    }
+    optset_align=saved;
+    Check(same,"AVX2 sparse consistency matches original ConsPair after each of three rounds");
+}
+#endif
+
 void TestLongerGrid() {
     const uint32_t lens[] = {1, 2, 3, 31, 32, 33, 64};
     for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); ++i) {
@@ -571,6 +661,60 @@ void TestLongerGrid() {
                             std::to_string(lens[j]) + " finalize matches");
         }
     }
+}
+
+// Exercise both sparse consumers against the unchanged dense score and
+// threshold paths. Reverse the order of 32-cell chunks, preserve lane order,
+// and include adjacent jobs sharing the first/last chunk.
+void TestSparsePosterior() {
+    PosteriorWorkspace work;
+    SparsePosterior a, b;
+    uint32_t seed = 7;
+    bool same = true;
+    for (uint32_t lx : {1u, 2u, 7u, 31u, 32u, 33u, 72u}) {
+        for (uint32_t ly : {1u, 3u, 16u, 31u, 32u, 33u, 127u}) {
+            const uint32_t count = lx*ly;
+            for (unsigned variant = 0; variant < 6; ++variant) {
+                const unsigned base = (lx + ly + variant*7) % 32;
+                std::vector<float> q(count, LOG_ZERO);
+                std::vector<float> fwd(5*(lx+1)*(ly+1), 0.0f), bwd(fwd.size(), 0.0f);
+                for (uint32_t k = 0; k < count; ++k) {
+                    seed = 1664525u*seed + 1013904223u;
+                    if (variant == 1) q[k] = 0.0f;
+                    if (variant == 2) q[k] = MIN_SPARSE_SCORE;
+                    if (variant == 3) q[k] = std::nextafter(MIN_SPARSE_SCORE, -10.0f);
+                    if (variant == 4 || (variant == 5 && (seed >> 28) == 0))
+                        q[k] = float(int(seed % 600) - 588)/100.0f;
+                    fwd[5*((k/ly+1)*(ly+1) + k%ly+1)] = q[k];
+                }
+                std::vector<SelectedQ> selected;
+                for (int group = int((base+count)/32); group >= 0; --group) {
+                    for (unsigned j = 0; j < 32; ++j) {
+                        const uint32_t id = 32*group + j;
+                        if (id > base+count) break;
+                        const float value = id < base || id == base+count ? 0.0f : q[id-base];
+                        if (value >= MIN_SPARSE_SCORE) selected.push_back({id, value});
+                    }
+                }
+                SelectedView view(selected.data(), uint32_t(selected.size()), base+count+1);
+                const float va = work.FromSelected(view, base, lx, ly, a);
+                const float vb = work.FromPlanes(fwd.data(), bwd.data(), 0, lx, ly, b);
+                std::vector<float> post;
+                FinalizePostFromQ(q.data(), lx, ly, MIN_SPARSE_SCORE, post);
+                const float ref = ComputeEaFromPost(post.data(), lx, ly);
+                same &= !memcmp(&va, &ref, sizeof(float)) && !memcmp(&vb, &ref, sizeof(float));
+                MySparseMx mx;
+                mx.FromPost(post.data(), lx, ly);
+                for (auto result : {&a, &b}) {
+                    same &= result->offsets.size() == lx+1 &&
+                            !memcmp(result->offsets.data(), mx.m_Offsets, (lx+1)*sizeof(uint32_t));
+                    same &= result->entries.size() == mx.m_VecSize &&
+                            (!mx.m_VecSize || !memcmp(result->entries.data(), mx.m_ValueVec, 8*mx.m_VecSize));
+                }
+            }
+        }
+    }
+    Check(same, "sparse EA and CSR are bitwise equal to dense DP and FromPost on 294 inputs");
 }
 
 } // namespace
@@ -607,6 +751,11 @@ int main(int argc, char **argv) {
     TestSha256();
     TestSnapshot();
     TestFinalizeAndThreshold();
+    TestSparsePosterior();
+#ifdef MUSCLE_AVX2_PAIRS
+    TestVectorPosteriors();
+    TestVectorConsistency();
+#endif
     TestBatchPlanner();
     TestValidation();
     TestCommitContract();

@@ -59,8 +59,6 @@ bool RunReferencePair(const uint8_t *x, uint32_t lx, const uint8_t *y, uint32_t 
         return false;
     }
 
-    // R0 AllocFB over-allocates by sizeof(float) (RISK-01).  We keep the exact R0
-    // behaviour here: the reference identity must not change before R1 exists.
     FloatBuf fwd(AllocFB(lx, ly));
     FloatBuf bwd(AllocFB(lx, ly));
     if (fwd.get() == nullptr || bwd.get() == nullptr) {

@@ -73,6 +73,7 @@ public:
     std::vector<PairResult> RunBatch(const HmmSnapshot &hmm, const SequencePool &pool,
                                      const std::vector<PairJob> &jobs) override {
         std::vector<PairResult> results;
+        if (jobs.empty()) return results;
         results.reserve(jobs.size());
 
         std::string err;

@@ -9,9 +9,9 @@
 //   * one context/stream/arena per backend instance; no per-pair context or
 //     allocation, and no cross-thread submission (the coordinator thread calls
 //     RunBatch from MPCFlat::CalcPosteriors);
-//   * the HMM snapshot, sequence pool and job list are borrowed read-only for the
-//     duration of the call; device copies are re-uploaded per batch so that a
-//     model change can never be silently mixed into a batch;
+//   * standalone direct CSR dispatch owns a single immutable pool and model
+//     for the lifetime of this backend. Other callers revalidate and upload
+//     on each batch, including Super5 and diagnostics;
 //   * RunBatch is synchronous: it returns only after every device->host copy has
 //     completed, so no device view escapes.
 
@@ -44,11 +44,6 @@ const size_t kAlign = 256;
 // A warp reserves consecutive slots for scores retained by the existing
 // host log threshold. Positions are unique, so reservation order never
 // changes arithmetic. If the scratch buffer fills we use the full plane.
-struct SelectedQ {
-    unsigned index;
-    float value;
-};
-
 __global__ void SelectQ(const float *q, unsigned n, float cutoff, SelectedQ *out, unsigned capacity,
                         unsigned *count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -79,7 +74,9 @@ public:
     explicit CudaPairBackend(const BackendConfig &config)
         : m_Config(config), m_LastDumpValid(false) {}
 
-    ~CudaPairBackend() override {}
+    ~CudaPairBackend() override {
+        if (m_Pinned) cudaFreeHost(m_Pinned);
+    }
 
     bool Init(std::string &err) {
         if (!m_Ctx.Init(m_Config.device, m_Config.device_budget_bytes, err))
@@ -115,9 +112,11 @@ public:
             return results;
         }
 
-        // This checks the version and live scores and recomputes the
-        // digest from the fields. One validation suffices per batch.
-        if (!HmmSnapshotMatchesCurrent(hmm, err)) {
+        // Only the per-alignment dispatcher opts into immutable inputs.
+        // Verification and general-purpose callers always use live checks.
+        const bool fixed = m_Config.direct_sparse && !m_Config.verify && UseCompactPairs();
+        const bool reuse = fixed && m_Pool == &pool && m_Model == &hmm;
+        if (!reuse && !HmmSnapshotMatchesCurrent(hmm, err)) {
             for (size_t k = 0; k < jobs.size(); ++k)
                 results.push_back(MakeResult(jobs[k], PairStatus::CpuFallback,
                                              "snapshot mismatch: " + err));
@@ -145,6 +144,11 @@ public:
         if (UseCompactPairs() && cells <= 0xffffff00ull && spare > 1024)
             capacity = unsigned(std::min<uint64_t>(cells / 8, (spare - 1024) / sizeof(SelectedQ)));
         auto &arena = m_Ctx.Arena();
+        // A growth frees the original device storage, even if an optional
+        // reservation fails. Invalidate before trying either reservation.
+        if (!reuse || required + (capacity ? 1024 + uint64_t(capacity)*sizeof(SelectedQ) : 0)
+                     > arena.Capacity())
+            m_Resident = false;
         if (capacity && !arena.Reserve(size_t(required + 1024 + capacity * sizeof(SelectedQ)),
                                        size_t(m_Config.device_budget_bytes), err)) {
             capacity = 0;
@@ -164,12 +168,24 @@ public:
             return results;
         }
 
+        if (fixed) {
+            m_Pool = &pool;
+            m_Model = &hmm;
+            m_Resident = true;
+        }
+
         // ---- host finalization: thresholds, expf, EA (CPU semantics) ----
         results.resize(jobs.size());
         if (UseCompactPairs()) {
             StageTrace::Scope finalize("pair_backend.host_finalize", "cpu");
-            FinalizeBatch(jobs, m_HostQ.data(), m_HostQOffsets,
-                          hmm.min_sparse_score, results, m_Config.host_workers);
+            if (!m_Direct || m_Config.verify)
+                FinalizeBatch(jobs, m_HostQ.data(), m_HostQOffsets,
+                              hmm.min_sparse_score, results, m_Config.host_workers);
+            if (m_Direct) {
+                SelectedView view(m_Transfer, m_Count, size_t(cells));
+                FinalizeSelectedBatch(jobs, view, m_HostQOffsets, results, m_Config.host_workers,
+                                      m_Config.verify);
+            }
         }
         for (size_t k = 0; k < jobs.size(); ++k) {
             PairResult &r = MakeInto(results[k], jobs[k]);
@@ -342,24 +358,27 @@ private:
         cudaStream_t stream = m_Ctx.Stream();
         {
             StageTrace::Scope scope("pair_backend.h2d", BackendName());
-            scope.SetBytes(kModelBytes + pool.bytes.size());
-            if (!CudaCheck(cudaMemcpyAsync(d_match, hmm.match.data(), sizeof(float) * 65536,
-                                           cudaMemcpyHostToDevice, stream),
-                           "copy match scores", err))
-                return false;
-            if (!CudaCheck(cudaMemcpyAsync(d_ins, hmm.ins.data(), sizeof(float) * 256,
-                                           cudaMemcpyHostToDevice, stream),
-                           "copy insert scores", err))
-                return false;
-            if (!CudaCheck(cudaMemcpyAsync(d_pool, pool.bytes.data(), pool.bytes.size(),
-                                           cudaMemcpyHostToDevice, stream),
-                           "copy sequence pool", err))
-                return false;
-            if (!CudaCheck(cudaMemcpyAsync(d_offsets, pool.offsets.data(),
-                                           sizeof(uint64_t) * pool.offsets.size(),
-                                           cudaMemcpyHostToDevice, stream),
-                           "copy pool offsets", err))
-                return false;
+            scope.SetBytes((m_Resident ? 0 : kModelBytes + pool.bytes.size() +
+                            sizeof(uint64_t) * pool.offsets.size()) + 40 * n);
+            if (!m_Resident) {
+                if (!CudaCheck(cudaMemcpyAsync(d_match, hmm.match.data(), sizeof(float) * 65536,
+                                               cudaMemcpyHostToDevice, stream),
+                               "copy match scores", err))
+                    return false;
+                if (!CudaCheck(cudaMemcpyAsync(d_ins, hmm.ins.data(), sizeof(float) * 256,
+                                               cudaMemcpyHostToDevice, stream),
+                               "copy insert scores", err))
+                    return false;
+                if (!CudaCheck(cudaMemcpyAsync(d_pool, pool.bytes.data(), pool.bytes.size(),
+                                               cudaMemcpyHostToDevice, stream),
+                               "copy sequence pool", err))
+                    return false;
+                if (!CudaCheck(cudaMemcpyAsync(d_offsets, pool.offsets.data(),
+                                               sizeof(uint64_t) * pool.offsets.size(),
+                                               cudaMemcpyHostToDevice, stream),
+                               "copy pool offsets", err))
+                    return false;
+            }
             if (!CudaCheck(cudaMemcpyAsync(d_seq_x, h_seq_x.data(), sizeof(uint32_t) * n,
                                            cudaMemcpyHostToDevice, stream),
                            "copy job seq_x", err) ||
@@ -410,41 +429,39 @@ private:
         batch.n_jobs = int(n);
         batch.full_grid = !UseCompactPairs();
 
+        const bool trace = StageTrace::Instance().IsOpen();
         cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
-        if (!CudaCheck(cudaEventCreate(&ev_start), "cudaEventCreate", err) ||
-            !CudaCheck(cudaEventCreate(&ev_stop), "cudaEventCreate", err)) {
-            if (ev_start) cudaEventDestroy(ev_start);
-            return false;
-        }
-        cudaEventRecord(ev_start, stream);
-
-        bool ok = LaunchForward(params, batch, kBlockThreads, stream, err);
-        if (ok)
-            ok = LaunchBackward(params, batch, kBlockThreads, stream, err);
-        if (ok && batch.full_grid)
-            ok = LaunchPosteriorQ(params, batch, kBlockThreads, stream, err);
-
-        cudaEventRecord(ev_stop, stream);
-        if (ok && !CudaCheck(cudaStreamSynchronize(stream), "stream synchronize", err))
-            ok = false;
-        if (ok) {
-            float device_ms = 0.0f;
-            std::string timing_err;
-            if (CudaCheck(cudaEventElapsedTime(&device_ms, ev_start, ev_stop),
-                          "cudaEventElapsedTime", timing_err)) {
-                StageTrace::Scope scope("pair_backend.kernels", BackendName());
-                scope.SetDeviceMs(double(device_ms));
-            } else {
-                // Timing only: the result is already correct, but the failure is
-                // recorded rather than silently dropped.
-                StageTrace::Scope scope("pair_backend.kernels.timing_error", BackendName());
-                scope.SetFallbackReason(timing_err);
+        if (trace) {
+            if (!CudaCheck(cudaEventCreate(&ev_start), "create start event", err) ||
+                !CudaCheck(cudaEventCreate(&ev_stop), "create end event", err)) {
+                if (ev_start) cudaEventDestroy(ev_start);
+                return false;
             }
+            cudaEventRecord(ev_start, stream);
         }
-        cudaEventDestroy(ev_start);
-        cudaEventDestroy(ev_stop);
-        if (!ok)
-            return false;
+        const int threads = std::all_of(jobs.begin(), jobs.end(), [](const PairJob &j) {
+            return std::min(j.len_x, j.len_y) < 32;
+        }) ? 32 : kBlockThreads;
+        bool ok = LaunchForward(params, batch, threads, stream, err);
+        if (ok)
+            ok = LaunchBackward(params, batch, threads, stream, err);
+        if (ok && batch.full_grid)
+            ok = LaunchPosteriorQ(params, batch, threads, stream, err);
+        // The count or data transfer waits on this same stream. Do not
+        // introduce an additional synchronization just to time an untraced run.
+        if (trace) {
+            cudaEventRecord(ev_stop, stream);
+            if (ok) ok = CudaCheck(cudaStreamSynchronize(stream), "kernel synchronize", err);
+            if (ok) {
+                float ms = 0;
+                ok = CudaCheck(cudaEventElapsedTime(&ms, ev_start, ev_stop), "kernel timing", err);
+                StageTrace::Scope scope("pair_backend.kernels", BackendName());
+                scope.SetDeviceMs(double(ms));
+            }
+            cudaEventDestroy(ev_start);
+            cudaEventDestroy(ev_stop);
+        }
+        if (!ok) return false;
 
         // ---- device -> host: q (and Z for dumps) ----
         m_HostQOffsets.assign(n, 0);
@@ -453,7 +470,7 @@ private:
             m_HostQOffsets[k] = total_cells;
             total_cells += size_t(jobs[k].len_x) * size_t(jobs[k].len_y);
         }
-        m_HostQ.resize(total_cells);
+        m_Direct = false;
         {
             StageTrace::Scope scope("pair_backend.d2h", BackendName());
             const float *device_q = d_floats + q_base;
@@ -479,12 +496,37 @@ private:
                     return false;
             }
             const bool selected = capacity && count <= capacity;
+            m_Direct = selected && m_Config.direct_sparse;
             const bool dense = !selected || m_Config.verify;
+            if (!m_Direct || dense)
+                m_HostQ.resize(total_cells);
+            m_Count = selected ? count : 0;
+            m_Transfer = nullptr;
             uint64_t transferred = capacity ? sizeof(unsigned) : 0;
             if (selected && count) {
-                m_Selected.resize(count);
-                transferred += size_t(count) * sizeof(SelectedQ);
-                if (!CudaCheck(cudaMemcpyAsync(m_Selected.data(), packed,
+                const size_t bytes = size_t(count) * sizeof(SelectedQ);
+                transferred += bytes;
+                if (bytes > m_PinnedBytes && bytes <= m_Config.pinned_budget_bytes) {
+                    if (m_Pinned) cudaFreeHost(m_Pinned);
+                    m_Pinned = nullptr;
+                    m_PinnedBytes = 0;
+                    const size_t want = std::min<uint64_t>(m_Config.pinned_budget_bytes,
+                                                          std::max<size_t>(bytes*2, 1u<<20));
+                    const auto rc = cudaMallocHost(reinterpret_cast<void **>(&m_Pinned), want);
+                    if (rc == cudaSuccess)
+                        m_PinnedBytes = want;
+                    else if (rc == cudaErrorMemoryAllocation)
+                        cudaGetLastError();
+                    else
+                        return CudaCheck(rc, "reserve pinned q buffer", err);
+                }
+                if (bytes <= m_PinnedBytes)
+                    m_Transfer = m_Pinned;
+                else {
+                    m_Selected.resize(count);
+                    m_Transfer = m_Selected.data();
+                }
+                if (!CudaCheck(cudaMemcpyAsync(m_Transfer, packed,
                                                size_t(count) * sizeof(SelectedQ),
                                                cudaMemcpyDeviceToHost, stream),
                                "copy selected q", err))
@@ -515,7 +557,7 @@ private:
                 if (dense) {
                     std::vector<float> restored(total_cells, hmm.log_zero);
                     for (unsigned j = 0; j < count; ++j) {
-                        const auto &v = m_Selected[j];
+                        const auto &v = m_Transfer[j];
                         if (v.index >= total_cells) {
                             err = "invalid q index";
                             return false;
@@ -529,10 +571,10 @@ private:
                             return false;
                         }
                     }
-                } else {
+                } else if (!m_Direct) {
                     std::fill(m_HostQ.begin(), m_HostQ.end(), hmm.log_zero);
                     for (unsigned j = 0; j < count; ++j) {
-                        const auto &v = m_Selected[j];
+                        const auto &v = m_Transfer[j];
                         if (v.index >= total_cells) {
                             err = "invalid q index";
                             return false;
@@ -623,6 +665,14 @@ private:
     uint64_t m_TotalBytes = 0;
     std::string m_DeviceName;
 
+    bool m_Direct = false;
+    bool m_Resident = false;
+    const SequencePool *m_Pool = nullptr;
+    const HmmSnapshot *m_Model = nullptr;
+    SelectedQ *m_Pinned = nullptr;
+    size_t m_PinnedBytes = 0;
+    SelectedQ *m_Transfer = nullptr;
+    unsigned m_Count = 0;
     std::vector<SelectedQ> m_Selected;
     std::vector<float> m_HostQ;
     std::vector<size_t> m_HostQOffsets;

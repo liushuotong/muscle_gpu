@@ -6,7 +6,6 @@
 #include <cstring>
 #include <limits>
 #include <map>
-#include <set>
 #include <vector>
 
 #include "muscle.h"
@@ -135,6 +134,18 @@ bool CommitPairResult(MPCFlat &msa, const PairResult &result, std::string &err) 
     if (result.len_x != lx || result.len_y != ly) {
         err = "commit: result lengths do not match the MPCFlat pair";
         return false;
+    }
+    if (!result.sparse.offsets.empty()) {
+        if (!std::isfinite(result.ea)) {
+            err = "commit: non-finite sparse EA";
+            return false;
+        }
+        auto &mx = msa.GetSparsePost(result.pair_index);
+        result.sparse.Store(mx, lx, ly);
+        mx.m_X = msa.GetBytePtr(pr.first);
+        mx.m_Y = msa.GetBytePtr(pr.second);
+        msa.m_DistMx[pr.first][pr.second] = msa.m_DistMx[pr.second][pr.first] = result.ea;
+        return true;
     }
     uint64_t cells = 0;
     if (!CheckedMul64(lx, ly, cells) || cells != result.post.size()) {
@@ -334,6 +345,7 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
     bcfg.device = opts.device;
     bcfg.device_budget_bytes = opts.device_budget_bytes;
     bcfg.compact_pairs = gpu_requested && optset_align && !optset_super5 && !optset_super4;
+    bcfg.direct_sparse = bcfg.compact_pairs;
     bcfg.debug_dump_fb = false;
 
     if (gpu_requested) {
@@ -381,9 +393,21 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
     g_Counters.batches = batches.size();
     g_Counters.oversized_pairs = oversize.size();
 
-    std::vector<PairResult> committed;
-    committed.reserve(jobs.size());
-    std::set<uint32_t> fallback_pairs;
+    // Direct results are already committed before releasing the batch.
+    // Retain only completion flags and records for the rare CPU retries.
+    std::vector<PairResult> committed(bcfg.compact_pairs ? 0 : jobs.size());
+    std::vector<unsigned char> done(jobs.size(), 0);
+    std::map<uint32_t, PairResult> retries;
+    auto remember = [&](PairResult &&r) {
+        const auto i = r.pair_index;
+        if (i >= done.size() || done[i])
+            Die("duplicate or invalid backend pair %u", i);
+        done[i] = 1;
+        if (r.status == PairStatus::CpuFallback)
+            retries.emplace(i, std::move(r));
+        else if (!bcfg.compact_pairs)
+            committed[i] = std::move(r);
+    };
 
     const char *backend_name = backend->BackendName();
 
@@ -447,7 +471,6 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
             case PairStatus::CpuFallback:
             case PairStatus::ResourceError:
                 ++g_Counters.pairs_cpu_fallback;
-                fallback_pairs.insert(job.pair_index);
                 if (g_Counters.pairs_cpu_fallback <= 5) {
                     ProgressLog("CPU fallback pair %u: %s\n", job.pair_index,
                                 r.reason.c_str());
@@ -483,7 +506,6 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
                     r.status = PairStatus::CpuFallback;
                     r.reason = "gpu_verify: " + report.reason;
                     ++g_Counters.pairs_cpu_fallback;
-                    fallback_pairs.insert(job.pair_index);
                 }
             }
             if (r.status == PairStatus::Ok)
@@ -507,37 +529,26 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
                 if (!errors[k].empty())
                     Die("backend commit failed for pair %u: %s", results[k].pair_index, errors[k].c_str());
         }
-        for (auto &r : results) {
-            if (bcfg.compact_pairs) {
-                std::vector<float>().swap(r.post);
-                std::vector<float>().swap(r.q);
-            }
-            committed.push_back(std::move(r));
-        }
+        for (auto &r : results) remember(std::move(r));
     }
 
     for (size_t k = 0; k < oversize.size(); ++k) {
         const PairJob &job = jobs[oversize[k]];
         ++g_Counters.pairs_cpu_fallback;
-        fallback_pairs.insert(job.pair_index);
-        committed.push_back(MakeFallbackResult(
+        remember(MakeFallbackResult(
             job, PairStatus::CpuFallback,
             "pair workspace exceeds the configured device budget"));
     }
 
     // ---- commit in original pair order; CPU fallbacks re-run the R0 path ----
-    std::stable_sort(committed.begin(), committed.end(),
-                     [](const PairResult &a, const PairResult &b) {
-                         return a.pair_index < b.pair_index;
-                     });
-
     const uint PairCount = uint(msa.m_Pairs.size());
     uint PairCounter = 0;
-    for (size_t k = 0; k < committed.size(); ++k) {
-        const PairResult &r = committed[k];
+    for (size_t k = 0; k < done.size(); ++k) {
+        if (!done[k]) Die("missing backend result for pair %u", unsigned(k));
         ProgressStep(PairCounter++, PairCount, "Calc posteriors");
-
-        if (r.status == PairStatus::CpuFallback) {
+        auto retry = retries.find(uint32_t(k));
+        if (retry != retries.end()) {
+            const auto &r = retry->second;
             if (verbose)
                 Log("CPU fallback pair %u: %s\n", r.pair_index, r.reason.c_str());
             StageTrace::Scope scope("pair_backend.commit", "cpu");
@@ -547,20 +558,14 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
             continue;
         }
         std::string cerr;
-        if (!bcfg.compact_pairs && !CommitPairResult(msa, r, cerr))
-            Die("backend commit failed for pair %u: %s", r.pair_index, cerr.c_str());
-        {
+        if (!bcfg.compact_pairs && !CommitPairResult(msa, committed[k], cerr))
+            Die("backend commit failed for pair %u: %s", unsigned(k), cerr.c_str());
+        if (trace.IsOpen()) {
             StageTrace::Scope scope("pair_backend.commit", backend_name);
-            scope.SetPairIndex(r.pair_index);
-            scope.SetCells(uint64_t(r.len_x) * uint64_t(r.len_y));
-            scope.SetNnz(msa.GetSparsePost(r.pair_index).m_Offsets[r.len_x]);
+            scope.SetPairIndex(k);
+            scope.SetCells(uint64_t(jobs[k].len_x) * jobs[k].len_y);
+            scope.SetNnz(msa.GetSparsePost(k).m_Offsets[jobs[k].len_x]);
         }
-    }
-
-    if (committed.size() != msa.m_Pairs.size()) {
-        Die("backend committed %u of %u pairs; refusing to continue with an "
-            "incomplete posterior set",
-            unsigned(committed.size()), unsigned(msa.m_Pairs.size()));
     }
 
     {
@@ -577,8 +582,8 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
                  (unsigned long long)g_Counters.verify_failed,
                  (unsigned long long)g_Counters.device_bytes);
         g_Summary = buf;
-        if (!fallback_pairs.empty())
-            g_Summary += " fallback_pairs=" + std::to_string(fallback_pairs.size());
+        if (!retries.empty())
+            g_Summary += " fallback_pairs=" + std::to_string(retries.size());
     }
     ProgressLog("%s\n", g_Summary.c_str());
     Log("Backend: %s\n", g_Summary.c_str());

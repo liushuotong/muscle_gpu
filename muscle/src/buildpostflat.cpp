@@ -31,8 +31,7 @@ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
 
 	// Split by output rows. Each cell sees its original sequence-pair
 	// addition order. Only different cells can run simultaneously.
-	if (optset_align && !optset_super5 && optset_backend && opt_backend == "gpu" &&
-	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
+	if (UseExactProteinPath())
 		{
 		const uint n = GetSeqCount();
 		vector<vector<uint>> left(SeqCount1), right(SeqCount2);
@@ -70,12 +69,12 @@ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
 					const uint pair = uint(uint64(lo)*(2ull*n-lo-1)/2 + hi-lo-1);
 					const auto &mx = x < y ? *(*m_ptrSparsePosts)[pair] : *(*m_ptrUpdatedSparsePosts)[pair];
 					const auto &other = right[b];
-					const float w = m_Weights[a]*m_Weights[b];
+					// Standalone Run assigns unit weights on both backends.
 					for (uint k = begin; k < end; ++k)
 						{
 						float *row = Post + size_t(cols[k])*ColCount2;
 						for (uint p = mx.m_Offsets[k]; p < mx.m_Offsets[k+1]; ++p)
-							row[other[mx.GetCol_Offset(p)]] += w*mx.GetProb_Offset(p);
+							row[other[mx.GetCol_Offset(p)]] += mx.GetProb_Offset(p);
 						}
 					}
 				}

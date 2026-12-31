@@ -21,6 +21,7 @@
 //     threshold: first q < min_sparse_score, then q >= 0 ? 1 : expf(q).
 //   * Post is a real probability in [0,1], row-major len_x*len_y.
 
+#include "gpu/exact_posterior.h"
 #include <array>
 #include <cstdint>
 #include <cstddef>
@@ -139,6 +140,7 @@ struct PairResult {
     uint32_t len_x;
     uint32_t len_y;
     std::vector<float> post;   // len_x*len_y, row-major, real probability
+    SparsePosterior sparse; // only for explicitly requested direct CSR commits
     float ea;                  // CalcAlnScoreFlat(post)/min(len_x,len_y)
     // Optional diagnostic only: q = F_M(i+1,j+1)+B_M(i+1,j+1)-Z.  Backends fill
     // it when verification/debug is requested; it never carries the result.
@@ -167,6 +169,7 @@ struct BackendConfig {
     uint64_t batch_budget_bytes;          // per-batch device budget (<= device_budget)
     uint32_t max_jobs_per_batch;          // scheduling bound
     unsigned host_workers = 1;
+    bool direct_sparse = false; // internal standalone dispatch, other consumers require post
     bool compact_pairs = false;          // only standalone protein -align on CUDA
     bool debug_dump_fb;                   // debug backends may export F/B copies
 

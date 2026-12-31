@@ -2,10 +2,10 @@
 #include "mysparsemx.h"
 
 // Each pair keeps its original support throughout consistency. The
-// standalone CUDA path knows the final size when allocating both copies.
+// standalone alignment path knows the final size when allocating both copies.
 static bool CompactSparseStorage()
 	{
-	return optset_align && !optset_super5 && !optset_super4 && optset_backend && opt_backend == "gpu";
+	return optset_align && !optset_super5 && !optset_super4;
 	}
 
 void MySparseMx::AllocVec(uint Size)
@@ -17,7 +17,7 @@ void MySparseMx::AllocVec(uint Size)
 
 	m_MaxVecSize = CompactSparseStorage() ? Size : Size + 256;
 	asserta(sizeof(float) == 4 && sizeof(uint) == 4);
-	m_ValueVec = myalloc(byte, m_MaxVecSize*8);
+	m_ValueVec = myalloc(byte, size_t(m_MaxVecSize)*8);
 	}
 
 float MySparseMx::GetMaxProbRow(uint i) const

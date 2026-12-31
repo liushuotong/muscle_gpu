@@ -11,24 +11,6 @@ uint32_t LengthBin(uint32_t len) {
     return bin;
 }
 
-namespace {
-
-struct SortKey {
-    uint32_t bin_x;
-    uint32_t bin_y;
-    uint32_t pair_index;
-    uint32_t job_index;
-
-    bool operator<(const SortKey &rhs) const {
-        if (bin_x != rhs.bin_x) return bin_x < rhs.bin_x;
-        if (bin_y != rhs.bin_y) return bin_y < rhs.bin_y;
-        if (pair_index != rhs.pair_index) return pair_index < rhs.pair_index;
-        return job_index < rhs.job_index;
-    }
-};
-
-} // namespace
-
 void PlanPairBatches(const std::vector<PairJob> &jobs, uint64_t budget_bytes,
                      uint32_t max_jobs_per_batch, std::vector<PairBatch> &batches,
                      std::vector<uint32_t> &oversize,
@@ -38,21 +20,35 @@ void PlanPairBatches(const std::vector<PairJob> &jobs, uint64_t budget_bytes,
     if (jobs.empty())
         return;
 
-    std::vector<SortKey> keys;
-    keys.reserve(jobs.size());
+    // ceil(log2(uint32)) is in [0,32]. The dispatcher already enumerates
+    // pairs in order. Keep the original secondary order for arbitrary callers.
+    std::vector<uint32_t> order(jobs.size());
+    bool sorted = true;
     for (size_t i = 0; i < jobs.size(); ++i) {
-        SortKey k;
-        k.bin_x = LengthBin(jobs[i].len_x);
-        k.bin_y = LengthBin(jobs[i].len_y);
-        k.pair_index = jobs[i].pair_index;
-        k.job_index = uint32_t(i);
-        keys.push_back(k);
+        order[i] = uint32_t(i);
+        if (i && jobs[i-1].pair_index > jobs[i].pair_index) sorted = false;
     }
-    std::stable_sort(keys.begin(), keys.end());
+    if (!sorted)
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return jobs[a].pair_index < jobs[b].pair_index;
+        });
+    size_t counts[33 * 33] = {};
+    std::vector<uint16_t> bins(jobs.size());
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        bins[i] = uint16_t(33 * LengthBin(jobs[i].len_x) + LengthBin(jobs[i].len_y));
+        ++counts[bins[i]];
+    }
+    size_t start = 0;
+    for (size_t &n : counts) {
+        const size_t size = n;
+        n = start;
+        start += size;
+    }
+    std::vector<uint32_t> by_bin(jobs.size());
+    for (auto i : order) by_bin[counts[bins[i]]++] = i;
 
     PairBatch current;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const uint32_t job_index = keys[i].job_index;
+    for (const uint32_t job_index : by_bin) {
         const PairJob &job = jobs[job_index];
         const uint64_t pair_bytes = EstimatePairWorkspaceBytes(job.len_x, job.len_y, compact);
         if (pair_bytes > budget_bytes) {

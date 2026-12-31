@@ -93,6 +93,7 @@ set(MUSCLE_GPU_CPP_SOURCES
   src/gpu/stage_trace.cpp
   src/gpu/hmm_snapshot.cpp
   src/gpu/pair_reference.cpp
+  src/gpu/exact_posterior.cpp
   src/gpu/posterior_finalize.cpp
   src/gpu/pair_backend_cpu.cpp
   src/gpu/batch_scheduler.cpp
@@ -110,6 +111,11 @@ if(NOT MUSCLE_CUDA)
 endif()
 
 add_library(muscle_core STATIC ${MUSCLE_CORE_SOURCES})
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+  target_sources(muscle_core PRIVATE src/avxpair.cpp)
+  set_source_files_properties(src/avxpair.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
+  target_compile_definitions(muscle_core PUBLIC MUSCLE_AVX2_PAIRS=1)
+endif()
 
 target_include_directories(muscle_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"

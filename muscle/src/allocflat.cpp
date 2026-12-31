@@ -35,8 +35,8 @@ float *AllocFB(uint LX, uint LY)
 	if (double(LX)*double(LY)*5 + 100 > double(INT_MAX))
 		Die("Sequences length %u, %u overflow HMM buffers", LX, LY);
 
-	uint64 Bytes = GetFBSize(LX, LY)*uint64(sizeof(float));
-	return myalloc(float, Bytes);
+	// myalloc already multiplies the element count by sizeof(float).
+	return myalloc(float, GetFBSize(LX, LY));
 	}
 
 float *AllocPost(uint LX, uint LY)

@@ -1,5 +1,6 @@
 #include "muscle.h"
 #include "mpcflat.h"
+#include "avxpair.h"
 #include "locallock.h"
 
 namespace {
@@ -123,8 +124,7 @@ void MPCFlat::ConsIter(uint Iter)
 	uint PairCount = SIZE(m_Pairs);
 	asserta(PairCount > 0);
 	unsigned ThreadCount = GetRequestedThreadCount();
-	if (optset_align && !optset_super5 && !optset_super4 && optset_backend && opt_backend == "gpu" &&
-	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
+	if (UseExactProteinPath())
 		{
 		const int n = int(GetSeqCount());
 		// Allocate on the coordinator before parallel writes. In particular
@@ -139,10 +139,51 @@ void MPCFlat::ConsIter(uint Iter)
 		// ProgressStep initializes its denominator on the zero-th call.
 		ProgressStep(0, PairCount, "Consistency (%u/%u)", Iter + 1, m_ConsistencyIterCount);
 		uint done = 0;
+#ifdef MUSCLE_AVX2_PAIRS
+		bool useVector = __builtin_cpu_supports("avx2") && !optd(gpu_verify,false);
+		for (uint i = 0; useVector && i < GetSeqCount(); ++i)
+			useVector = GetSeqLength(i) <= UINT16_MAX;
+		for (uint q = 0; useVector && q < PairCount; ++q)
+			useVector = GetSparsePost(q).m_VecSize <= UINT16_MAX;
+		// The second buffer holds transpose indices and new probabilities
+		// in distinct fields. Each entry maps to a source row and offset.
+		if (useVector)
+			{
+			for (uint q = 0; q < PairCount; ++q)
+				GetUpdatedSparsePost(q).AllocLX(GetSparsePost(q).m_LY);
+#pragma omp parallel num_threads(ThreadCount)
+				{
+				vector<uint> next;
+#pragma omp for schedule(static)
+				for (int p = 0; p < int(PairCount); ++p)
+					{
+					const auto &src = GetSparsePost(p);
+					auto &dst = GetUpdatedSparsePost(p);
+					dst.m_LX = src.m_LY;
+					dst.m_LY = src.m_LX;
+					dst.m_VecSize = src.m_Offsets[src.m_LX];
+					std::fill_n(dst.m_Offsets, dst.m_LX + 1, 0u);
+					for (uint t = 0; t < dst.m_VecSize; ++t)
+						++dst.m_Offsets[src.GetCol_Offset(t)+1];
+					for (uint i = 1; i <= dst.m_LX; ++i)
+						dst.m_Offsets[i] += dst.m_Offsets[i-1];
+					next.assign(dst.m_Offsets, dst.m_Offsets+dst.m_LX);
+					for (uint i = 0; i < src.m_LX; ++i)
+						for (uint t = src.m_Offsets[i]; t < src.m_Offsets[i+1]; ++t)
+							dst.SetCol_Offset(next[src.GetCol_Offset(t)]++, (i << 16) | t);
+					}
+				}
+			}
+#endif
 #pragma omp parallel for schedule(dynamic,1) num_threads(ThreadCount)
 		for (int y = n - 1; y > 0; --y)
 			{
-			ConsistencyForY(*this, uint(y));
+#ifdef MUSCLE_AVX2_PAIRS
+			if (useVector)
+				VectorConsistencyForY(*this,uint(y));
+			else
+#endif
+				ConsistencyForY(*this, uint(y));
 			Lock();
 			done += uint(y);
 			if (done > 1)
@@ -150,6 +191,20 @@ void MPCFlat::ConsIter(uint Iter)
 				  Iter + 1, m_ConsistencyIterCount);
 			Unlock();
 			}
+#ifdef MUSCLE_AVX2_PAIRS
+		if (useVector)
+			{
+#pragma omp parallel for num_threads(ThreadCount)
+			for (int p = 0; p < int(PairCount); ++p)
+				{
+				const auto &dst = GetUpdatedSparsePost(p);
+				auto &src = GetSparsePost(p);
+				for (uint t = 0; t < src.m_VecSize; ++t)
+					src.SetProb_Offset(t, dst.GetProb_Offset(t));
+				}
+			return;
+			}
+#endif
 		swap(m_ptrSparsePosts, m_ptrUpdatedSparsePosts);
 		return;
 		}
