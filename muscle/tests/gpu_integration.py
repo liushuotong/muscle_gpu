@@ -177,6 +177,57 @@ def main():
             print("FAIL: multibatch output differs from CPU")
             failures += 1
 
+    # Keep the logarithmic cutoff and final support distinct. Test the
+    # compact transfer without verify and the dense cross-check with verify.
+    for iters in (0, 1, 3):
+        files = []
+        for backend in ("cpu", "gpu"):
+            stem = os.path.join(args.workdir, "rounds_%d_%s" % (iters, backend))
+            cmd = [args.muscle, "-align", multibatch, "-output", stem + ".afa",
+                   "-backend", backend, "-threads", "2", "-consiters", str(iters),
+                   "-refineiters", "3", "-randseed", "1"]
+            if backend == "gpu" and iters == 1:
+                cmd.append("-gpu_verify")
+            if run(cmd, stem + ".log"):
+                print("FAIL: consistency rounds", iters, backend)
+                return 1
+            files.append(stem + ".afa")
+        with open(stem + ".log") as handle:
+            if ("CUDA consistency:" in handle.read()) != (iters > 0):
+                print("FAIL: unexpected consistency dispatch", iters)
+                failures += 1
+        with open(files[0], "rb") as a, open(files[1], "rb") as b:
+            if a.read() != b.read():
+                print("FAIL: consistency output differs", iters)
+                failures += 1
+
+    # Each pair fits in 1 MiB. Their combined graph exceeds it.
+    bounded = os.path.join(args.workdir, "bounded.fa")
+    with open(bounded, "w") as handle:
+        for k in range(40):
+            seq = residues * 4 + residues[k // 20] + residues[k % 20]
+            handle.write(">sample%d\n%s\n" % (k, seq))
+    for mb in (1, 64):
+        stem = os.path.join(args.workdir, "graph_%d" % mb)
+        cmd = [args.muscle, "-align", bounded, "-output", stem + ".afa",
+               "-backend", "gpu", "-threads", "2", "-refineiters", "3",
+               "-gpu_mem_mb", str(mb)]
+        if run(cmd, stem + ".log"):
+            print("FAIL: bounded consistency", mb)
+            return 1
+        with open(stem + ".log") as handle:
+            log = handle.read()
+        expected = "CPU consistency:" if mb == 1 else "CUDA consistency:"
+        if expected not in log or "pairs=780 ok=780 cpu_fallback=0" not in log:
+            print("FAIL: unexpected resource fallback", mb)
+            failures += 1
+        with open(stem + ".afa", "rb") as handle:
+            if mb == 1:
+                bounded_ref = handle.read()
+            elif bounded_ref != handle.read():
+                print("FAIL: CPU fallback and CUDA consistency differ")
+                failures += 1
+
     # A small pair fits in one MiB. The longer one exceeds that budget
     # even with three rolling diagonals. Require an actual, exact fallback.
     long_input = os.path.join(args.workdir, "budget.fa")

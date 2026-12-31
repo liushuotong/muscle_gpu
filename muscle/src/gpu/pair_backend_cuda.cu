@@ -1,9 +1,9 @@
 // CUDA pair backend v1 (T04/T05/T06).
 //
 // Scope: the ordinary amino-acid pair posterior used by MPCFlat::CalcPosteriors.
-// Everything after q (the two thresholds, expf, the sparse support set, the EA
-// score, the tree, consistency, progressive alignment and refinement) stays on
-// the CPU, exactly as RESEARCH_PLAN.md section 5 requires.
+// Compact jobs can omit log scores already mapped to zero by the CPU.
+// The host retains expf, expected-accuracy scoring and sparse conversion.
+// GPU consistency is a separate step after every pair has been committed.
 //
 // Ownership and lifetime rules:
 //   * one context/stream/arena per backend instance; no per-pair context or
@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -39,6 +40,33 @@ namespace {
 const int kBlockThreads = 128;
 const uint64_t kModelBytes = uint64_t(65536 + 256) * sizeof(float);
 const size_t kAlign = 256;
+
+// A warp reserves consecutive slots for scores retained by the existing
+// host log threshold. Positions are unique, so reservation order never
+// changes arithmetic. If the scratch buffer fills we use the full plane.
+struct SelectedQ {
+    unsigned index;
+    float value;
+};
+
+__global__ void SelectQ(const float *q, unsigned n, float cutoff, SelectedQ *out, unsigned capacity,
+                        unsigned *count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned lane = threadIdx.x & 31;
+    const bool keep = i < n && !(q[i] < cutoff);
+    const unsigned mask = __ballot_sync(0xffffffffu, keep);
+    if (!mask)
+        return;
+    unsigned first = 0;
+    if (!lane)
+        first = atomicAdd(count, __popc(mask));
+    first = __shfl_sync(0xffffffffu, first, 0);
+    if (keep) {
+        const unsigned k = first + __popc(mask & ((1u << lane) - 1u));
+        if (k < capacity)
+            out[k] = {i, q[i]};
+    }
+}
 
 struct ArenaLayout {
     uint64_t fwd_off;   // element offsets (floats) into the float region
@@ -87,24 +115,8 @@ public:
             return results;
         }
 
-        // The digest is recomputed from the fields so a corrupted snapshot cannot
-        // be used just because its stored digest matches itself.
-        if (hmm.semantics_version != PAIR_SEMANTICS_VERSION) {
-            for (size_t k = 0; k < jobs.size(); ++k)
-                results.push_back(MakeResult(jobs[k], PairStatus::CpuFallback,
-                                             "snapshot semantics_version mismatch"));
-            return results;
-        }
-        const std::string recomputed = HmmSnapshotDigestHex(hmm);
-        if (recomputed != DigestHex(hmm.digest)) {
-            for (size_t k = 0; k < jobs.size(); ++k)
-                results.push_back(MakeResult(jobs[k], PairStatus::CpuFallback,
-                                             "HMM snapshot digest mismatch"));
-            return results;
-        }
-        // The batch is defined by the model that is installed now: if the live
-        // tables moved after the snapshot was taken, refuse the batch instead of
-        // mixing two models inside one run.
+        // This checks the version and live scores and recomputes the
+        // digest from the fields. One validation suffices per batch.
         if (!HmmSnapshotMatchesCurrent(hmm, err)) {
             for (size_t k = 0; k < jobs.size(); ++k)
                 results.push_back(MakeResult(jobs[k], PairStatus::CpuFallback,
@@ -124,13 +136,29 @@ public:
             return results;
         }
 
-        if (!m_Ctx.Arena().Reserve(size_t(required), size_t(m_Config.device_budget_bytes), err)) {
+        uint64_t cells = 0;
+        for (const auto &job : jobs)
+            cells += uint64_t(job.len_x) * job.len_y;
+        // Optional staging is never a reason to reject an otherwise valid job.
+        const uint64_t spare = m_Config.device_budget_bytes - required;
+        unsigned capacity = 0;
+        if (UseCompactPairs() && cells <= 0xffffff00ull && spare > 1024)
+            capacity = unsigned(std::min<uint64_t>(cells / 8, (spare - 1024) / sizeof(SelectedQ)));
+        auto &arena = m_Ctx.Arena();
+        if (capacity && !arena.Reserve(size_t(required + 1024 + capacity * sizeof(SelectedQ)),
+                                       size_t(m_Config.device_budget_bytes), err)) {
+            capacity = 0;
+            if (cudaPeekAtLastError() == cudaErrorMemoryAllocation)
+                cudaGetLastError();
+            err.clear();
+        }
+        if (!arena.Reserve(size_t(required), size_t(m_Config.device_budget_bytes), err)) {
             for (size_t k = 0; k < jobs.size(); ++k)
                 results.push_back(MakeResult(jobs[k], PairStatus::ResourceError, err));
             return results;
         }
 
-        if (!UploadAndLaunch(hmm, pool, jobs, err)) {
+        if (!UploadAndLaunch(hmm, pool, jobs, capacity, err)) {
             for (size_t k = 0; k < jobs.size(); ++k)
                 results.push_back(MakeResult(jobs[k], PairStatus::DeviceError, err));
             return results;
@@ -138,9 +166,11 @@ public:
 
         // ---- host finalization: thresholds, expf, EA (CPU semantics) ----
         results.resize(jobs.size());
-        if (UseCompactPairs())
+        if (UseCompactPairs()) {
+            StageTrace::Scope finalize("pair_backend.host_finalize", "cpu");
             FinalizeBatch(jobs, m_HostQ.data(), m_HostQOffsets,
                           hmm.min_sparse_score, results, m_Config.host_workers);
+        }
         for (size_t k = 0; k < jobs.size(); ++k) {
             PairResult &r = MakeInto(results[k], jobs[k]);
             const size_t cells = size_t(jobs[k].len_x) * size_t(jobs[k].len_y);
@@ -238,7 +268,7 @@ private:
     }
 
     bool UploadAndLaunch(const HmmSnapshot &hmm, const SequencePool &pool,
-                         const std::vector<PairJob> &jobs, std::string &err) {
+                         const std::vector<PairJob> &jobs, unsigned capacity, std::string &err) {
         err.clear();
         DeviceArena &arena = m_Ctx.Arena();
         arena.Reset();
@@ -280,6 +310,10 @@ private:
                 layout[k].bwd_off = float_cursor;
                 float_cursor += RollingStateFloats(job.len_x, job.len_y);
             }
+        }
+        // The contiguous q region also allows one transfer for dense data.
+        const uint64_t q_base = float_cursor;
+        for (size_t k = 0; k < n; ++k) {
             layout[k].q_off = float_cursor;
             float_cursor += uint64_t(jobs[k].len_x) * uint64_t(jobs[k].len_y);
         }
@@ -420,25 +454,93 @@ private:
             total_cells += size_t(jobs[k].len_x) * size_t(jobs[k].len_y);
         }
         m_HostQ.resize(total_cells);
-        m_HostZ.resize(n);
         {
             StageTrace::Scope scope("pair_backend.d2h", BackendName());
-            scope.SetBytes(sizeof(float) * (total_cells + n));
-            for (size_t k = 0; k < n; ++k) {
-                const size_t cells = size_t(jobs[k].len_x) * size_t(jobs[k].len_y);
-                if (!CudaCheck(cudaMemcpyAsync(m_HostQ.data() + m_HostQOffsets[k],
-                                               d_floats + layout[k].q_off,
-                                               sizeof(float) * cells,
+            const float *device_q = d_floats + q_base;
+            unsigned count = 0;
+            SelectedQ *packed = nullptr;
+            if (capacity) {
+                auto *counter = static_cast<unsigned *>(arena.Alloc(sizeof(unsigned), kAlign));
+                packed = static_cast<SelectedQ *>(arena.Alloc(capacity * sizeof(SelectedQ), kAlign));
+                if (!counter || !packed) {
+                    err = "device arena exhausted during q selection";
+                    return false;
+                }
+                if (!CudaCheck(cudaMemsetAsync(counter, 0, sizeof(unsigned), stream),
+                               "zero selected q count", err))
+                    return false;
+                SelectQ<<<unsigned((total_cells + 255) / 256), 256, 0, stream>>>(
+                    device_q, unsigned(total_cells), hmm.min_sparse_score, packed, capacity, counter);
+                if (!CudaCheck(cudaGetLastError(), "select q", err) ||
+                    !CudaCheck(cudaMemcpyAsync(&count, counter, sizeof(unsigned),
                                                cudaMemcpyDeviceToHost, stream),
-                               "copy q to host", err))
+                               "read selected count", err) ||
+                    !CudaCheck(cudaStreamSynchronize(stream), "q count synchronize", err))
                     return false;
             }
-            if (!CudaCheck(cudaMemcpyAsync(m_HostZ.data(), d_z, sizeof(float) * n,
-                                           cudaMemcpyDeviceToHost, stream),
-                           "copy Z to host", err))
+            const bool selected = capacity && count <= capacity;
+            const bool dense = !selected || m_Config.verify;
+            uint64_t transferred = capacity ? sizeof(unsigned) : 0;
+            if (selected && count) {
+                m_Selected.resize(count);
+                transferred += size_t(count) * sizeof(SelectedQ);
+                if (!CudaCheck(cudaMemcpyAsync(m_Selected.data(), packed,
+                                               size_t(count) * sizeof(SelectedQ),
+                                               cudaMemcpyDeviceToHost, stream),
+                               "copy selected q", err))
+                    return false;
+            }
+            if (dense) {
+                transferred += total_cells * sizeof(float);
+                if (!CudaCheck(cudaMemcpyAsync(m_HostQ.data(), device_q, total_cells * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream),
+                               "copy q", err))
+                    return false;
+            }
+            if (m_Config.debug_dump_fb) {
+                m_HostZ.resize(n);
+                transferred += n * sizeof(float);
+                if (!CudaCheck(cudaMemcpyAsync(m_HostZ.data(), d_z, sizeof(float) * n,
+                                               cudaMemcpyDeviceToHost, stream),
+                               "copy Z", err))
+                    return false;
+            }
+            if (!CudaCheck(cudaStreamSynchronize(stream), "q transfer synchronize", err))
                 return false;
-            if (!CudaCheck(cudaStreamSynchronize(stream), "stream synchronize", err))
-                return false;
+            scope.SetBytes(transferred);
+            if (selected) {
+                scope.SetNnz(count);
+                // Omitted entries map to zero before EA. Never apply the
+                // probability cutoff until after the host expf and EA.
+                if (dense) {
+                    std::vector<float> restored(total_cells, hmm.log_zero);
+                    for (unsigned j = 0; j < count; ++j) {
+                        const auto &v = m_Selected[j];
+                        if (v.index >= total_cells) {
+                            err = "invalid q index";
+                            return false;
+                        }
+                        restored[v.index] = v.value;
+                    }
+                    for (size_t i = 0; i < total_cells; ++i) {
+                        const float ref = m_HostQ[i] < hmm.min_sparse_score ? hmm.log_zero : m_HostQ[i];
+                        if (memcmp(&ref, &restored[i], sizeof(float))) {
+                            err = "selected q differs from dense q";
+                            return false;
+                        }
+                    }
+                } else {
+                    std::fill(m_HostQ.begin(), m_HostQ.end(), hmm.log_zero);
+                    for (unsigned j = 0; j < count; ++j) {
+                        const auto &v = m_Selected[j];
+                        if (v.index >= total_cells) {
+                            err = "invalid q index";
+                            return false;
+                        }
+                        m_HostQ[v.index] = v.value;
+                    }
+                }
+            }
         }
 
         // Keep the raw device intermediates for debug dumps before the arena is
@@ -521,6 +623,7 @@ private:
     uint64_t m_TotalBytes = 0;
     std::string m_DeviceName;
 
+    std::vector<SelectedQ> m_Selected;
     std::vector<float> m_HostQ;
     std::vector<size_t> m_HostQOffsets;
     std::vector<float> m_HostZ;

@@ -72,3 +72,21 @@ The 2026-12-31 comparison used [Balifam100](https://github.com/rcedgar/balifam/t
 Each timed process used the same eight efficiency cores on an i9-14900K with an RTX A5000 and CUDA 13.2. Commands used `-align INPUT -threads 8 -perturb 0 -randseed 1 -perm none -output OUTPUT`, with `-backend gpu` added for the two CUDA builds. FAMSA used `-t 7 INPUT OUTPUT` to leave a core for coordination. An independent BB11005 pilot showed severe oversubscription with eight FAMSA workers on eight pinned cores. Wall time includes process startup and I/O. RSS is GNU time's peak RSS. GPU memory is per-process NVML usage sampled about every 4 ms, including context overhead. CPU checks and compilation used separate cores on the same host. These timings describe this subset and hardware.
 
 Super5 uses a separate path. On PF07679.1000 the original and experimental multi-threaded programs produced different alignments on repeat runs. Both reproduced the single-thread CPU output when limited to one thread. The Super5 scoring and clustering experiments are excluded from the compact path.
+
+## CUDA sparse consistency
+
+The 2027-01-01 test used the same 12 Balifam100 inputs, tools, core allocation, CPU host, scoring protocol and CLI parameters described above. The prior compact GPU build is commit `a2b8c84`. Measurements include process start, CUDA initialization, transfers, CPU stages and output. A timing pass runs each family once in a separate process. Timed invocations were serial, with neither tracing nor verification enabled. We ran three passes of the new build and three of FAMSA, with shuffled family order. Peak GPU memory is sampled per process and includes the CUDA context.
+
+| Method | Total seconds per pass | Max RSS MiB | Max GPU MiB | Mean SP % | Mean TC % |
+|---|---|---:|---:|---:|---:|
+| Prior compact GPU | 54.41 | 530.7 | 332 | 90.60 | 67.92 |
+| CUDA consistency | 14.77, 14.62, 14.42 | 531.3 | 1038 | 90.60 | 67.92 |
+| FAMSA 2.4.1 | 2.12, 1.65, 2.09 | 46.8 | 0 | 86.56 | 60.06 |
+
+[Family timings and reference scores](benchmarks/balifam_acceleration.tsv) list wall seconds per run and peak memory. Additional rows are equality checks only. To select these, remove the main 12 from the author's `balifam100/info/ids.txt` in file order, then take one-based ranks 1, 11, 21, 31 and 41. Every one of the 36 timed MUSCLE outputs matched the previous GPU alignment byte for byte with zero CPU pair fallbacks. A final rebuilt binary reproduced all 17 results. Tests cover this sample of families with 106–240 sequences. Super5 and large untested inputs are outside this claim.
+
+### Where the time went
+
+A separate instrumented pass of the prior build took 54.54 s. Disjoint intervals included 25.59 s in CPU consistency, 11.01 s in refinement (10.27 s building profile posteriors), 5.11 s checking and storing pair results, 3.93 s returning pair data and synchronizing, 1.95 s in pair kernels and 1.86 s checking HMM snapshots. A separate CUDA consistency trace reduced consistency including graph transfers to 2.15 s and refinement to 2.72 s. Query-score payloads fell from 11.96 GB to 0.48 GB. These bytes cover the pair backend only. The sparse graph requires additional transfers and workspace.
+
+Each retained coordinate is owned by a single thread. Sorted sparse row intersections preserve the order of the contributing sequences and residues. No new support threshold is applied during consistency. CPU profile workers split output rows, retaining the order of additions within each cell. The verification path compares GPU consistency to the CPU result. The one-MiB graph test exercises CPU fallback and compares it with CUDA. The previous CPU and GPU timings above remain a historical comparison.

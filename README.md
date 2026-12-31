@@ -34,13 +34,15 @@ cmake --build build/cpu --parallel 4
 ctest --test-dir build/cpu --output-on-failure
 ```
 
-The GPU preserves the five-state log-domain Forward/Backward recurrences, polynomial LOG_ADD, thresholds and operand order. Posterior conversion, expected-accuracy scoring and sparse matrix construction remain on the CPU. No FP16, fast math, banding or pruning is introduced.
+The GPU preserves the five-state log-domain Forward/Backward recurrences, polynomial LOG_ADD, thresholds and operand order. The host retains probability conversion, expected-accuracy scoring and construction of the initial sparse matrices. No FP16, fast math, banding or pruning is introduced.
 
-For standalone amino-acid `-align`, the CUDA backend reuses three anti-diagonals and a match plane. CPU threads finalize posterior batches, then the coordinator stores sparse results and releases the dense buffers. The consistency step reuses a column index across pairs. Debug exports retain the full Forward and Backward grids. The GPU memory option limits the pair arena. CUDA context memory and host memory are separate.
+Standalone protein `-align` on CUDA uses three rolling anti-diagonals and one match plane. It transfers scores that pass the original log cutoff, with dense transfer available for full batches and verification. Sparse consistency runs on the GPU with one writer per output and the CPU accumulation order. A graph that exceeds the available budget uses indexed CPU consistency. CPU workers cache column maps and split profile updates by output row. Debug exports retain the full Forward and Backward grids.
+
+`-gpu_mem_mb` limits the device workspace in each phase. A CUDA context also needs memory. `-gpu_verify` checks the compact transfer, validates posterior pairs against CPU, and compares the final consistency values bitwise when GPU consistency runs. Super5 retains its earlier implementation and its documented clustering limitations.
 
 ## Measured results
 
-[Balifam comparison](docs/BENCHMARKS.md#balifam-protein-alignment) covers 12 families of 106–240 proteins. The compact GPU path reproduced every prior GPU output byte for byte on these inputs. The separate Super5 experiment remains outside the default implementation.
+For [12 Balifam inputs](docs/BENCHMARKS.md#cuda-sparse-consistency), three passes took 14.42–14.77 s on an RTX A5000 and eight CPU cores. The earlier compact build took 54.41 s in one pass. FAMSA 2.4.1 used 1.65–2.12 s, with different alignments. All 12 outputs and five additional families matched the previous compact GPU results byte for byte. Peak sampled GPU memory rose from 332 to 1,038 MiB. See the [individual timings](docs/benchmarks/balifam_acceleration.tsv).
 
 ### Historical measurements
 

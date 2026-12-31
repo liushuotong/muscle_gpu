@@ -123,7 +123,7 @@ void MPCFlat::ConsIter(uint Iter)
 	uint PairCount = SIZE(m_Pairs);
 	asserta(PairCount > 0);
 	unsigned ThreadCount = GetRequestedThreadCount();
-	if (optset_align && optset_backend && opt_backend == "gpu" &&
+	if (optset_align && !optset_super5 && !optset_super4 && optset_backend && opt_backend == "gpu" &&
 	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
 		{
 		const int n = int(GetSeqCount());

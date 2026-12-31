@@ -29,6 +29,60 @@ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
 		for (uint j = 0; j < ColCount2; ++j)
 			Post[Ix++] = 0;
 
+	// Split by output rows. Each cell sees its original sequence-pair
+	// addition order. Only different cells can run simultaneously.
+	if (optset_align && !optset_super5 && optset_backend && opt_backend == "gpu" &&
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
+		{
+		const uint n = GetSeqCount();
+		vector<vector<uint>> left(SeqCount1), right(SeqCount2);
+		vector<uint> xs(SeqCount1), ys(SeqCount2);
+		for (uint a = 0; a < SeqCount1; ++a)
+			{
+			auto seq = MSA1.GetSequence(a);
+			seq->GetPosToCol(left[a]);
+			xs[a] = GetMyInputSeqIndex(seq->m_Label);
+			}
+		for (uint b = 0; b < SeqCount2; ++b)
+			{
+			auto seq = MSA2.GetSequence(b);
+			seq->GetPosToCol(right[b]);
+			ys[b] = GetMyInputSeqIndex(seq->m_Label);
+			}
+		const unsigned workers = GetRequestedThreadCount();
+#pragma omp parallel num_threads(workers) if(SeqCount1*SeqCount2 >= workers)
+			{
+			const uint t = omp_get_thread_num(), nt = omp_get_num_threads();
+			const uint first = uint(size_t(t)*ColCount1/nt);
+			const uint last = uint(size_t(t+1)*ColCount1/nt);
+			for (uint a = 0; a < SeqCount1; ++a)
+				{
+				const auto &cols = left[a];
+				const uint begin = uint(lower_bound(cols.begin(), cols.end(), first) - cols.begin());
+				const uint end = uint(lower_bound(cols.begin()+begin, cols.end(), last) - cols.begin());
+				if (begin == end) continue;
+				const uint x = xs[a];
+				for (uint b = 0; b < SeqCount2; ++b)
+					{
+					const uint y = ys[b];
+					assert(x < n && y < n && x != y);
+					const uint lo = min(x,y), hi = max(x,y);
+					const uint pair = uint(uint64(lo)*(2ull*n-lo-1)/2 + hi-lo-1);
+					const auto &mx = x < y ? *(*m_ptrSparsePosts)[pair] : *(*m_ptrUpdatedSparsePosts)[pair];
+					const auto &other = right[b];
+					const float w = m_Weights[a]*m_Weights[b];
+					for (uint k = begin; k < end; ++k)
+						{
+						float *row = Post + size_t(cols[k])*ColCount2;
+						for (uint p = mx.m_Offsets[k]; p < mx.m_Offsets[k+1]; ++p)
+							row[other[mx.GetCol_Offset(p)]] += w*mx.GetProb_Offset(p);
+						}
+					}
+				}
+			}
+		return;
+		}
+
 // for each s in MSA1
 	vector<uint> PosToCol1;
 	vector<uint> PosToCol2;

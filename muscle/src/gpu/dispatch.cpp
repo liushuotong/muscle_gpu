@@ -333,7 +333,7 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
     bcfg.verify = opts.verify;
     bcfg.device = opts.device;
     bcfg.device_budget_bytes = opts.device_budget_bytes;
-    bcfg.compact_pairs = gpu_requested && optset_align;
+    bcfg.compact_pairs = gpu_requested && optset_align && !optset_super5 && !optset_super4;
     bcfg.debug_dump_fb = false;
 
     if (gpu_requested) {
@@ -489,13 +489,26 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
             if (r.status == PairStatus::Ok)
                 ++g_Counters.pairs_ok;
         }
-        // After checking the batch, write independent pairs into their
-        // original sparse slots. Keep only metadata for the ordered pass.
+        // Independent pairs write disjoint slots. Keep dense buffers only
+        // until this batch has produced its sparse matrices and EA scores.
+        if (bcfg.compact_pairs) {
+            StageTrace::Scope commit("pair_backend.sparsify", "cpu");
+            std::vector<std::string> errors(results.size());
+            const int count = int(results.size());
+            const unsigned workers = std::min(bcfg.host_workers, unsigned(count));
+#pragma omp parallel for num_threads(workers) schedule(static) if(workers > 1)
+            for (int k = 0; k < count; ++k) {
+                auto &r = results[k];
+                if (r.status == PairStatus::Ok && !CommitPairResult(msa, r, errors[k]) &&
+                    errors[k].empty())
+                    errors[k] = "invalid pair result";
+            }
+            for (int k = 0; k < count; ++k)
+                if (!errors[k].empty())
+                    Die("backend commit failed for pair %u: %s", results[k].pair_index, errors[k].c_str());
+        }
         for (auto &r : results) {
-            if (bcfg.compact_pairs && r.status == PairStatus::Ok) {
-                std::string msg;
-                if (!CommitPairResult(msa, r, msg))
-                    Die("backend commit failed for pair %u: %s", r.pair_index, msg.c_str());
+            if (bcfg.compact_pairs) {
                 std::vector<float>().swap(r.post);
                 std::vector<float>().swap(r.q);
             }

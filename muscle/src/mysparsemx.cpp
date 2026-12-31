@@ -5,7 +5,7 @@
 // standalone CUDA path knows the final size when allocating both copies.
 static bool CompactSparseStorage()
 	{
-	return optset_align && optset_backend && opt_backend == "gpu";
+	return optset_align && !optset_super5 && !optset_super4 && optset_backend && opt_backend == "gpu";
 	}
 
 void MySparseMx::AllocVec(uint Size)
@@ -125,7 +125,9 @@ void MySparseMx::FromPost(const float *Post, uint LX, uint LY)
 	m_LX = LX;
 	m_LY = LY;
 
-	AllocLX(LX);
+	// The legacy allocation accounting is shared across OpenMP workers.
+#pragma omp critical(muscle_sparse_allocation)
+	{ AllocLX(LX); }
 	uint Offset = 0;
 	for (uint i = 0; i < LX; ++i)
 		{
@@ -137,7 +139,8 @@ void MySparseMx::FromPost(const float *Post, uint LX, uint LY)
 	m_Offsets[LX] = Offset;
 
 	m_VecSize = Offset;
-	AllocVec(m_VecSize);
+#pragma omp critical(muscle_sparse_allocation)
+	{ AllocVec(m_VecSize); }
 
 	Offset = 0;
 	for (uint i = 0; i < LX; ++i)

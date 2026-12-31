@@ -1,3 +1,8 @@
+#include <cmath>
+#include <cstring>
+#include "gpu/consistency.h"
+#include "gpu/dispatch.h"
+#include "gpu/backend_registry.h"
 // Modified 2026-10-08: MUSCLE GPU backend integration; see ../../NOTICE.md (GPLv3).
 #include "muscle.h"
 #include "mpcflat.h"
@@ -179,6 +184,63 @@ void MPCFlat::Consistency()
 	if (SeqCount < 3)
 		return;
 
+#ifdef MUSCLE_CUDA_ENABLED
+	if (optset_align && !optset_super5 && !optset_super4 && optset_backend &&
+	  opt_backend == "gpu" && g_Alpha == ALPHA_Amino && !Mega::m_Loaded &&
+	  m_ConsistencyIterCount > 0)
+		{
+		muscle_gpu::BackendOptions opts;
+		string reason;
+		if (!muscle_gpu::ResolveBackendOptions(opts, reason))
+			Die("%s", reason.c_str());
+		muscle_gpu::BackendConfig config;
+		config.device = opts.device;
+		config.device_budget_bytes = opts.device_budget_bytes;
+		const uint64_t budget = muscle_gpu::ResolveDeviceBudget(config, reason);
+		vector<muscle_gpu::SparsePairView> views;
+		views.reserve(m_Pairs.size());
+		for (uint k = 0; k < m_Pairs.size(); ++k)
+			{
+			auto &mx = GetSparsePost(k);
+			const auto &pr = m_Pairs[k];
+			views.push_back({pr.first, pr.second, mx.m_LX, mx.m_LY, mx.m_Offsets, mx.m_ValueVec});
+			}
+		vector<float> scores;
+		muscle_gpu::StageTrace::Scope trace("consistency.sparse", "cuda");
+		const auto status = muscle_gpu::DeviceConsistency(views, SeqCount,
+		  m_ConsistencyIterCount, opts.device, budget, scores, reason);
+		if (status == muscle_gpu::ConsistencyResult::Failed)
+			Die("CUDA consistency failed: %s", reason.c_str());
+		if (status == muscle_gpu::ConsistencyResult::Completed)
+			{
+			trace.SetNnz(scores.size());
+			ProgressLog("CUDA consistency: %u iterations, %llu entries\n", m_ConsistencyIterCount,
+			  (unsigned long long) scores.size());
+			if (opts.verify)
+				for (uint iter = 0; iter < m_ConsistencyIterCount; ++iter)
+					ConsIter(iter);
+			size_t i = 0;
+			for (uint k = 0; k < m_Pairs.size(); ++k)
+				{
+				auto &mx = GetSparsePost(k);
+				for (uint p = 0; p < mx.m_Offsets[mx.m_LX]; ++p, ++i)
+					{
+					if (i >= scores.size() || !(scores[i] >= 0.0f) || !std::isfinite(scores[i]))
+						Die("invalid CUDA consistency score at pair %u, offset %u", k, p);
+					const float ref = mx.GetProb_Offset(p);
+					if (opts.verify && memcmp(&scores[i], &ref, sizeof(float)))
+						Die("consistency differs at pair %u, offset %u", k, p);
+					mx.SetProb_Offset(p, scores[i]);
+					}
+				}
+			asserta(i == scores.size());
+			return;
+			}
+		trace.SetFallbackReason(reason);
+		ProgressLog("CPU consistency: %s\n", reason.c_str());
+		}
+#endif
+
 	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
 		ConsIter(Iter);
 	}
@@ -310,6 +372,50 @@ void MPCFlat::Run_Super4(MultiSequence *ConsensusSeqs)
 	CalcGuideTree();
 	}
 
+// The second consistency buffer is unused after the final iteration.
+// During progressive merges either sequence can occur on the left. Store
+// the reverse CSR once so a worker can own a disjoint range of columns.
+static void PrepareReverseRows(MPCFlat &msa)
+	{
+	for (uint i = 0; i < msa.m_Pairs.size(); ++i)
+		{
+		const auto &m = msa.GetSparsePost(i);
+		auto &r = msa.GetUpdatedSparsePost(i);
+		r.m_LX = m.m_LY;
+		r.m_LY = m.m_LX;
+		r.m_X = m.m_Y;
+		r.m_Y = m.m_X;
+		r.m_VecSize = m.m_Offsets[m.m_LX];
+		r.AllocLX(r.m_LX);
+		r.AllocVec(r.m_VecSize);
+		}
+	const int count = int(msa.m_Pairs.size());
+	const unsigned threads = GetRequestedThreadCount();
+#pragma omp parallel num_threads(threads)
+		{
+		vector<uint> cursor;
+#pragma omp for schedule(static)
+		for (int i = 0; i < count; ++i)
+			{
+			const auto &m = msa.GetSparsePost(i);
+			auto &r = msa.GetUpdatedSparsePost(i);
+			std::fill_n(r.m_Offsets, r.m_LX + 1, 0u);
+			for (uint p = 0; p < r.m_VecSize; ++p)
+				++r.m_Offsets[m.GetCol_Offset(p) + 1];
+			for (uint j = 1; j <= r.m_LX; ++j)
+				r.m_Offsets[j] += r.m_Offsets[j-1];
+			cursor.assign(r.m_Offsets, r.m_Offsets + r.m_LX);
+			for (uint x = 0; x < m.m_LX; ++x)
+				for (uint p = m.m_Offsets[x]; p < m.m_Offsets[x+1]; ++p)
+					{
+					const uint t = cursor[m.GetCol_Offset(p)]++;
+					r.SetCol_Offset(t, x);
+					r.SetProb_Offset(t, m.GetProb_Offset(p));
+					}
+			}
+		}
+	}
+
 void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 	{
 	assert(OriginalInputSeqs != 0);
@@ -355,8 +461,20 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 
 	Consistency();
 	CalcJoinOrder();
+	if (optset_align && !optset_super5 && optset_backend && opt_backend == "gpu" &&
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
+		{
+		muscle_gpu::StageTrace::Scope trace("profile.reverse_index", "cpu");
+		PrepareReverseRows(*this);
+		}
+	{
+	muscle_gpu::StageTrace::Scope trace("profile.progressive", "cpu");
 	ProgressiveAlign();
+	}
+	{
+	muscle_gpu::StageTrace::Scope trace("profile.refinement", "cpu");
 	Refine();
+	}
 	asserta(m_MSA != 0);
 	SortMSA();
 

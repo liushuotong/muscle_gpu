@@ -180,6 +180,7 @@ if(MUSCLE_CUDA)
   set(MUSCLE_CUDA_SOURCES
     src/gpu/cuda_context.cu
     src/gpu/pair_forward.cu
+    src/gpu/consistency.cu
     src/gpu/pair_backward.cu
     src/gpu/pair_backend_cuda.cu
   )
