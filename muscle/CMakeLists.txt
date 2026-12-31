@@ -9,8 +9,8 @@
 #     myutils.h); no empty OpenMP stub is ever substituted.
 #   * gitver.txt is generated in the build tree only; src/ is never written to,
 #     and no upstream commit hash is invented.
-#   * Default flags keep upstream semantics: no -ffast-math.  MUSCLE_STRICT_FP
-#     adds -ffp-contract=off for a separately named strict reference build.
+#   * No fast math. AVX2 builds disable FP contraction for both the scalar
+#     and vector code. MUSCLE_STRICT_FP requests this on other targets too.
 #   * MUSCLE_CUDA=ON adds -fmad=false --ftz=false --prec-div=true --prec-sqrt=true
 #     for the CUDA translation units (no fast math, no TF32/FP16).
 
@@ -35,7 +35,7 @@ endif()
 
 option(MUSCLE_CUDA "Build the CUDA pair backend (requires nvcc + a CUDA device)" OFF)
 option(MUSCLE_SANITIZE "Build with AddressSanitizer+UndefinedBehaviorSanitizer" OFF)
-option(MUSCLE_STRICT_FP "Add -ffp-contract=off (strict FP reference build, separate identity)" OFF)
+option(MUSCLE_STRICT_FP "Disable FP contraction even on targets without the AVX2 implementation" OFF)
 option(MUSCLE_ENABLE_WARNINGS "Enable -Wall -Wextra for the new T00+ code only" OFF)
 set(MUSCLE_GITVER "archive-R0"
     CACHE STRING "Value written to build/generated/gitver.txt (provenance of this tree)")
@@ -50,10 +50,17 @@ else()
   set(MUSCLE_GNU_LIKE OFF)
 endif()
 
+set(MUSCLE_BUILD_AVX2 OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+  set(MUSCLE_BUILD_AVX2 ON)
+endif()
+
 set(MUSCLE_BASE_FLAGS "")
 if(MUSCLE_GNU_LIKE)
   list(APPEND MUSCLE_BASE_FLAGS -fno-strict-aliasing)
-  if(MUSCLE_STRICT_FP)
+  # An FMA-capable baseline can fuse scalar LOG_ADD and consistency
+  # operations. Preserve the same two roundings as AVX2 and CUDA.
+  if(MUSCLE_STRICT_FP OR MUSCLE_BUILD_AVX2)
     list(APPEND MUSCLE_BASE_FLAGS -ffp-contract=off)
   endif()
 endif()
@@ -111,9 +118,9 @@ if(NOT MUSCLE_CUDA)
 endif()
 
 add_library(muscle_core STATIC ${MUSCLE_CORE_SOURCES})
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+if(MUSCLE_BUILD_AVX2)
   target_sources(muscle_core PRIVATE src/avxpair.cpp)
-  set_source_files_properties(src/avxpair.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
+  set_source_files_properties(src/avxpair.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
   target_compile_definitions(muscle_core PUBLIC MUSCLE_AVX2_PAIRS=1)
 endif()
 

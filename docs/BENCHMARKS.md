@@ -2,12 +2,54 @@
 
 ## Exact sparse scoring on CPU and CUDA
 
-The January 1, 2027 evaluation used a frozen implementation of standalone
-protein `-align` and the same CPU mask (16,18,20,22,24,26,28,30, eight physical
+The January 1, 2027 evaluation used the protein `-align` implementation in
+[9c277ac](https://github.com/liushuotong/muscle_gpu/commit/9c277acbd01bb4fb2d4164f7b9b099d3fa0e89e2)
+and the same CPU mask (16,18,20,22,24,26,28,30, eight physical
 efficiency cores on an i9-14900K). GPU runs also used an RTX A5000. The CPU mode
 of the CUDA-enabled executable ran without device work. A separate CPU-only
 build was checked for correctness. The GPU to CPU comparison includes the extra
 hardware. Compare CPU to CPU and GPU to GPU for implementation speedups.
+
+The timings predate the build change that disables floating-point contraction
+in scalar code on AVX2 builds. The benchmark used GCC 14.3 targeting x86-64-v2
+with CUDA 13.2.51. See [build verification](FRONTEND_VALIDATION.md).
+
+### Balifam1000 validation
+
+We sampled [Balifam1000](https://github.com/rcedgar/balifam/tree/f2a46ac425834b4acecce7e0d7cd1439090ffca2/balifam1000)
+from the same revision as Balifam100. Each sample retained all reference rows.
+For each family we shuffled the remaining IDs with Python `random.Random(20270101)`,
+took the prefix needed to reach each size, then restored input order. The
+samples are nested. The 104 inputs below come from 56 distinct families.
+
+| Panel | Inputs | Both backends byte-identical to 0ddaf64 | Same bytes as Bioconda 5.3 | Same rows by ID as Bioconda | Same SP and TC as Bioconda |
+|---|---:|---:|---:|---:|---:|
+| 56 families × 150 sequences | 56 | 56 | 32 | 50 | 56 |
+| 12 of those families × 50, 100, 200 and 300 sequences | 48 | 48 | 24 | 45 | 47 |
+
+Rows were compared with all gap positions retained. Scores use T-Coffee's
+one-decimal percentages on the projected reference positions. At 150 sequences
+the aligned rows differed from Bioconda for PF00150, PF00224, PF00343,
+PF02836, PF07679 and PF13378. In the other panel, PF00505 and PF02878
+differed at 200 sequences and PF07679 at 300. Only PF00505 at 200 had a
+score difference (SP 98.5% for Bioconda and 99.0% for both backends,
+TC 93.9% for all three).
+
+The [56-family timing comparison](../README.md#all-56-balifam1000-families-at-150-sequences-each)
+uses one fresh process per method and input with `-align`, `-threads 8`,
+`-perturb 0 -randseed 1 -perm none` and explicit CPU or GPU selection in the
+fork. Each family contributes equally to the mean SP and TC. This single
+pass does not assess run-to-run variation.
+
+The 12-family panel includes PF00009, PF00018, PF00037, PF02878, PF07679,
+PF14604, PF00084, PF00505, PF00051, PF09173, PF14497 and PF00970.
+The last seven were sampled across mean length ranks among remaining
+families with at most 50 references and mean length at most 110 residues
+at 300 sequences. At 500, 700 and 1,000 sequences only PF00037 has matched
+data for the three MUSCLE configurations. These larger inputs are excluded
+from the 104-input comparison.
+
+### Balifam100 and cross-dataset measurements
 
 **Inputs and measurements.** Cases PF00625.100, PF13378.100 and PF13561.100
 were selected for an unmodified 0ddaf64 CPU runtime of 60–300 seconds. The

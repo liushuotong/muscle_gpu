@@ -1,4 +1,27 @@
-# muscle_gpu frontend verification (2026-10-08)
+# Build and frontend verification
+
+## Protein alignment build · 2027-01-01
+
+| Host | Build | CTest |
+|---|---|---:|
+| macOS, Apple Silicon | Apple Clang 21, CPU only | 9/9 |
+| Ubuntu, i9-14900K | GCC 13.3, CPU only, `-march=x86-64-v3` | 9/9 |
+| Ubuntu, RTX A5000 | GCC 14.3, CUDA 13.2.51, SM 86 | 14/14 |
+
+The macOS build also produced identical `tiny3.fa` alignments from both
+executable names. The two Ubuntu builds passed all 98 checks in
+`backend_contract --suite quick`, including the AVX2 and scalar comparisons.
+
+The [first GCC 15.2 run](https://github.com/liushuotong/muscle_gpu/actions/runs/53041312644)
+failed two bitwise comparisons. We reproduced both failures on GCC 13.3 by
+compiling the scalar recurrences and consistency updates for x86-64-v3 with
+`-ffp-contract=fast`. Rebuilding those files with `-ffp-contract=off` restored
+bitwise agreement. AVX2 builds now apply this flag to the entire CPU core.
+This preserves separate rounding of multiplication and addition in both
+implementations. The checks still require exact agreement on all 121 length
+pairs and after each of three consistency rounds.
+
+## Historical frontend verification · 2026-10-08
 
 The new frontend was compiled and smoke-checked independently of the historical performance results.
 

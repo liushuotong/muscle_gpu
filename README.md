@@ -5,6 +5,24 @@ This independent GPLv3 fork of [Robert C. Edgar's MUSCLE](https://github.com/rce
 keeps the MUSCLE command line and output formats. The main optimizations target
 protein `-align`. Super5 uses a separate hybrid implementation.
 
+## Project status · 2027-01-01
+
+**Implemented.** Protein `-align` supports AVX2 with a scalar fallback, CUDA
+Pair-HMM and consistency kernels, sparse expected-accuracy scoring and
+parallel CPU profile alignment. Both executables build without CUDA.
+
+**Verified.** [Build tests](docs/FRONTEND_VALIDATION.md) passed on Apple
+Silicon and Linux x86-64 (9/9 each), and on an RTX A5000 (14/14).
+On [104 Balifam1000 inputs](docs/BENCHMARKS.md#balifam1000-validation),
+both backends reproduced the previous fork (`0ddaf64`) byte for byte. Against
+Bioconda MUSCLE 5.3, 95 inputs had identical aligned rows after matching
+sequence IDs. SP and TC agreed to one decimal place on 103 inputs.
+
+**Open issues.** Investigate the nine differences from Bioconda, test more
+GPU architectures and resolve the [Super5 clustering variability](docs/SUPER5.md).
+At 500, 700 and 1,000 sequences the GPU sweep covers 12 families. Matched
+CPU and Bioconda results at those sizes cover one family.
+
 ## Build and run
 
 Both builds produce `muscle` (CPU by default) and `muscle_gpu` (prefers CUDA
@@ -66,9 +84,25 @@ For Super5 or a diversified alignment ensemble, keep the usual MUSCLE options.
 
 ## Protein alignment benchmarks
 
-Three Balifam100 families were selected for long runtimes on the previous
-CPU implementation. Each process used the same eight physical efficiency
-cores of an i9-14900K. GPU runs also used an RTX A5000.
+The January 1 benchmark used eight physical efficiency cores on an i9-14900K.
+CUDA runs also used an RTX A5000. The timings below belong to the
+[benchmark build](docs/BENCHMARKS.md#exact-sparse-scoring-on-cpu-and-cuda).
+
+### All 56 Balifam1000 families at 150 sequences each
+
+Each method ran once per family. The median is across families. Total time
+includes process startup and transfers.
+
+| Implementation | Median per family | Total time | Mean SP | Mean TC |
+|---|---:|---:|---:|---:|
+| Bioconda MUSCLE 5.3 | 14.61 s | 1,732.32 s | 90.37% | 65.52% |
+| This fork, CPU | 1.80 s | 180.54 s | 90.37% | 65.52% |
+| This fork, CUDA | 1.00 s | 65.61 s | 90.37% | 65.52% |
+
+Both backends finished faster than Bioconda on all 56 inputs in this pass.
+CUDA finished faster than this fork's CPU implementation on 46 of 56.
+
+### Three Balifam100 families selected for long CPU runtimes
 
 | Implementation | Total wall time | Peak host RSS | Peak GPU memory |
 |---|---:|---:|---:|
