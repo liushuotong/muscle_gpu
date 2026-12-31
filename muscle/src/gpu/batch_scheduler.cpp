@@ -31,7 +31,8 @@ struct SortKey {
 
 void PlanPairBatches(const std::vector<PairJob> &jobs, uint64_t budget_bytes,
                      uint32_t max_jobs_per_batch, std::vector<PairBatch> &batches,
-                     std::vector<uint32_t> &oversize) {
+                     std::vector<uint32_t> &oversize,
+                     bool compact) {
     batches.clear();
     oversize.clear();
     if (jobs.empty())
@@ -53,7 +54,7 @@ void PlanPairBatches(const std::vector<PairJob> &jobs, uint64_t budget_bytes,
     for (size_t i = 0; i < keys.size(); ++i) {
         const uint32_t job_index = keys[i].job_index;
         const PairJob &job = jobs[job_index];
-        const uint64_t pair_bytes = EstimatePairWorkspaceBytes(job.len_x, job.len_y);
+        const uint64_t pair_bytes = EstimatePairWorkspaceBytes(job.len_x, job.len_y, compact);
         if (pair_bytes > budget_bytes) {
             oversize.push_back(job_index);
             continue;

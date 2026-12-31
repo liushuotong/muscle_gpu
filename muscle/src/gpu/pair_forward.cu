@@ -18,6 +18,7 @@ const unsigned HMM_IY = 2;
 const unsigned HMM_JX = 3;
 const unsigned HMM_JY = 4;
 
+template<bool Full>
 __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) {
     const int job = blockIdx.x;
     if (job >= batch.n_jobs)
@@ -50,7 +51,7 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
     const float ins_y0 = params.ins[y_seq[0]];
     const float emit_x0_y0 = params.match[unsigned(x_seq[0]) * 256u + unsigned(y_seq[0])];
 
-    const uint32_t ly1 = ly + 1;
+    float *match_q = batch.arena + batch.q_off[job];
     const int lx_i = int(lx);
     const int ly_i = int(ly);
     const int ndiag = lx_i + ly_i + 1;
@@ -65,7 +66,7 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
 
         for (int i = lo + int(threadIdx.x); i <= hi; i += int(blockDim.x)) {
             const int j = d - i;
-            float *cell = flat + 5 * (size_t(i) * ly1 + size_t(j));
+            float *cell = PairCell<Full>(flat, i, j, lx_i, ly_i);
             if (i == 0 && j == 0) {
                 cell[HMM_M] = log_zero;
                 cell[HMM_IX] = log_zero;
@@ -82,7 +83,7 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
                     cell[HMM_IX] = tSI + ins_x0;
                     cell[HMM_JX] = tSJ + ins_x0;
                 } else {
-                    const float *prev = flat + 5 * (size_t(i - 1) * ly1 + 0);
+                    const float *prev = PairCell<Full>(flat, i - 1, 0, lx_i, ly_i);
                     cell[HMM_IX] = prev[HMM_IX] + tII + emit_x;
                     cell[HMM_JX] = prev[HMM_JX] + tJJ + emit_x;
                 }
@@ -96,7 +97,7 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
                     cell[HMM_IY] = tSI + ins_y0;
                     cell[HMM_JY] = tSJ + ins_y0;
                 } else {
-                    const float *prev = flat + 5 * (size_t(0) * ly1 + size_t(j - 1));
+                    const float *prev = PairCell<Full>(flat, 0, j - 1, lx_i, ly_i);
                     cell[HMM_IY] = prev[HMM_IY] + tII + emit_y;
                     cell[HMM_JY] = prev[HMM_JY] + tJJ + emit_y;
                 }
@@ -108,7 +109,7 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
                     // Special entry: the source seeds M(1,1) directly.
                     cell[HMM_M] = tSM + emit_x0_y0;
                 } else {
-                    const float *prev = flat + 5 * (size_t(i - 1) * ly1 + size_t(j - 1));
+                    const float *prev = PairCell<Full>(flat, i - 1, j - 1, lx_i, ly_i);
                     const float m_m = prev[HMM_M] + tMM;
                     const float ix_m = prev[HMM_IX] + tIM;
                     const float jx_m = prev[HMM_JX] + tJM;
@@ -121,8 +122,8 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
                     cell[HMM_M] = sum_prev + emit_pair;
                 }
 
-                const float *up = flat + 5 * (size_t(i - 1) * ly1 + size_t(j));
-                const float *left = flat + 5 * (size_t(i) * ly1 + size_t(j - 1));
+                const float *up = PairCell<Full>(flat, i - 1, j, lx_i, ly_i);
+                const float *left = PairCell<Full>(flat, i, j - 1, lx_i, ly_i);
 
                 const float prev_m_up = up[HMM_M];
                 const float prev_m_left = left[HMM_M];
@@ -143,8 +144,20 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
                 const float jy_jy = left[HMM_JY] + tJJ;
                 cell[HMM_JY] = DeviceLogAdd2(jy_jy, m_jy, log_zero) + emit_y;
             }
+            if (!Full && i && j)
+                match_q[size_t(i - 1) * ly + (j - 1)] = cell[HMM_M];
         }
         __syncthreads();
+    }
+    // The backward terminal cell is fixed. Preserve the exact serial
+    // summation order used by KernelPosteriorQ before recycling the grid.
+    if (!Full && threadIdx.x == 0) {
+        const float *end = PairCell<Full>(flat, lx_i, ly_i, lx_i, ly_i);
+        const float terminal[5] = {tSM, tSI, tSI, tSJ, tSJ};
+        float z = log_zero;
+        for (unsigned state = 0; state < 5; ++state)
+            DeviceLogPlusEquals(z, end[state] + terminal[state], log_zero);
+        batch.z_out[job] = z;
     }
 }
 
@@ -157,7 +170,10 @@ bool LaunchForward(const DevicePairParams &params, const DeviceBatch &batch,
         return true;
     if (block_threads <= 0)
         block_threads = 128;
-    KernelForward<<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
+    if (batch.full_grid)
+        KernelForward<true><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
+    else
+        KernelForward<false><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
     return CudaCheck(cudaGetLastError(), "KernelForward launch", err);
 }
 

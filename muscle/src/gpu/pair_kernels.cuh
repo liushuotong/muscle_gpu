@@ -1,10 +1,7 @@
 #pragma once
 
-// Shared device-side layout for the v1 pair kernels.
-//
-// One CTA per pair job; the CTA walks anti-diagonals with __syncthreads() between
-// them.  Cell (i,j) of an (Lx+1)x(Ly+1) grid lives at 5*((i)*(Ly+1)+j) + state in
-// the cell-major five-state layout, with state order [M, IX, IY, JX, JY].
+// One CTA walks each pair, with five states [M, IX, IY, JX, JY] per cell.
+// The full grid remains available for debug exports.
 
 #include <cuda_runtime.h>
 
@@ -36,7 +33,19 @@ struct DeviceBatch {
     float *arena;
     float *z_out;                   // per job, total probability Z
     int n_jobs;
+    bool full_grid;
 };
+
+// Use the shorter coordinate as a collision-free lane index on each
+// diagonal. Keep d, d-1 and d-2 distinct, including boundary cells.
+template<bool Full>
+__device__ __forceinline__ float *PairCell(float *base, int i, int j, int lx, int ly) {
+    if constexpr (Full)
+        return base + 5 * (size_t(i) * (ly + 1) + j);
+    const size_t width = size_t(lx < ly ? lx : ly) + 1;
+    const size_t lane = lx < ly ? i : j;
+    return base + 5 * ((unsigned(i + j) % 3u) * width + lane);
+}
 
 // Launch one CTA per job; `block_threads` must be a multiple of 32 (default 128).
 bool LaunchForward(const DevicePairParams &params, const DeviceBatch &batch,

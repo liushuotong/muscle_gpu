@@ -36,7 +36,13 @@ ctest --test-dir build/cpu --output-on-failure
 
 The GPU preserves the five-state log-domain Forward/Backward recurrences, polynomial LOG_ADD, thresholds and operand order. Posterior conversion, expected-accuracy scoring and sparse matrix construction remain on the CPU. No FP16, fast math, banding or pruning is introduced.
 
+For standalone amino-acid `-align`, the CUDA backend reuses three anti-diagonals and a match plane. CPU threads finalize posterior batches, then the coordinator stores sparse results and releases the dense buffers. The consistency step reuses a column index across pairs. Debug exports retain the full Forward and Backward grids. The GPU memory option limits the pair arena. CUDA context memory and host memory are separate.
+
 ## Measured results
+
+[Balifam comparison](docs/BENCHMARKS.md#balifam-protein-alignment) covers 12 families of 106–240 proteins. The compact GPU path reproduced every prior GPU output byte for byte on these inputs. The separate Super5 experiment remains outside the default implementation.
+
+### Historical measurements
 
 Super5 on the first48 bundled RdRp sequences, `-perm all`, took **21.07 s CPU8 vs10.73 s GPU8** median: **1.96x** end-to-end, three alternating repetitions, all four outputs byte-identical each time. Original CPU EACluster non-reproducibility was observed on a60-sequence input; that failed equality case is documented and excluded from validated speedup claims. See [Super5 results](docs/BENCHMARKS.md#super5-measurements-with-the-current-executable).
 

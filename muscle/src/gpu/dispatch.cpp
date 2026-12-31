@@ -332,6 +332,8 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
     bcfg.kind = gpu_requested ? BackendKind::Gpu : BackendKind::Cpu;
     bcfg.verify = opts.verify;
     bcfg.device = opts.device;
+    bcfg.device_budget_bytes = opts.device_budget_bytes;
+    bcfg.compact_pairs = gpu_requested && optset_align;
     bcfg.debug_dump_fb = false;
 
     if (gpu_requested) {
@@ -340,7 +342,12 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
         if (budget == 0)
             Die("-backend gpu: cannot resolve the device memory budget: %s", berr.c_str());
         bcfg.device_budget_bytes = budget;
-        bcfg.batch_budget_bytes = budget;
+        const uint64_t overhead = BatchOverheadBytes(pool);
+        bcfg.batch_budget_bytes = (budget > overhead) ? budget - overhead : 0;
+        if (bcfg.compact_pairs) {
+            bcfg.max_jobs_per_batch = 128;
+            bcfg.host_workers = GetRequestedThreadCount();
+        }
         bcfg.pinned_budget_bytes = std::min<uint64_t>(budget / 8, 1024 * MIB);
     } else {
         bcfg.device_budget_bytes = 0;
@@ -369,7 +376,8 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
 
     std::vector<PairBatch> batches;
     std::vector<uint32_t> oversize;
-    PlanPairBatches(jobs, bcfg.batch_budget_bytes, bcfg.max_jobs_per_batch, batches, oversize);
+    PlanPairBatches(jobs, bcfg.batch_budget_bytes, bcfg.max_jobs_per_batch, batches, oversize,
+                    bcfg.compact_pairs);
     g_Counters.batches = batches.size();
     g_Counters.oversized_pairs = oversize.size();
 
@@ -480,7 +488,18 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
             }
             if (r.status == PairStatus::Ok)
                 ++g_Counters.pairs_ok;
-            committed.push_back(r);
+        }
+        // After checking the batch, write independent pairs into their
+        // original sparse slots. Keep only metadata for the ordered pass.
+        for (auto &r : results) {
+            if (bcfg.compact_pairs && r.status == PairStatus::Ok) {
+                std::string msg;
+                if (!CommitPairResult(msa, r, msg))
+                    Die("backend commit failed for pair %u: %s", r.pair_index, msg.c_str());
+                std::vector<float>().swap(r.post);
+                std::vector<float>().swap(r.q);
+            }
+            committed.push_back(std::move(r));
         }
     }
 
@@ -515,7 +534,7 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
             continue;
         }
         std::string cerr;
-        if (!CommitPairResult(msa, r, cerr))
+        if (!bcfg.compact_pairs && !CommitPairResult(msa, r, cerr))
             Die("backend commit failed for pair %u: %s", r.pair_index, cerr.c_str());
         {
             StageTrace::Scope scope("pair_backend.commit", backend_name);

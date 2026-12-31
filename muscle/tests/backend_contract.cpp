@@ -120,6 +120,11 @@ std::vector<PairSpec> DpPairs() {
     e.x = "MKAVMKAVMKAVMKAVMKAVMKAVMKAVMKAV";
     e.y = "MKAWMKAWMKAWMKAW";
     v.push_back(e);
+    // Cross the 128-thread block width and exercise both ring orientations.
+    const std::string x = std::string(139, 'A') + "WKPL";
+    const std::string y = "WKPL" + std::string(281, 'I');
+    v.push_back({x, y});
+    v.push_back({y, x});
     return v;
 }
 
@@ -156,9 +161,9 @@ void TestCpuBackendMatchesReference(const HmmSnapshot &snap, bool gpu) {
 
     BackendConfig config;
     config.kind = gpu ? BackendKind::Gpu : BackendKind::Cpu;
-    config.verify = false;
-    // Keep q on the host for the GPU gate comparison.
-    config.debug_dump_fb = gpu;
+    config.compact_pairs = gpu;
+    config.verify = gpu;  // request q without enabling the full-grid dump
+    config.debug_dump_fb = false;
     std::string err;
     if (gpu) {
         const uint64_t budget = ResolveDeviceBudget(config, err);
@@ -180,6 +185,28 @@ void TestCpuBackendMatchesReference(const HmmSnapshot &snap, bool gpu) {
     Check(results.size() == jobs.size(), "RunBatch returns one result per job");
     if (results.size() != jobs.size())
         return;
+
+    if (gpu) {
+        config.debug_dump_fb = true;
+        auto debug = CreatePairBackend(config, err);
+        Check(debug != nullptr, "full-grid oracle backend");
+        if (!debug) return;
+        const auto full = debug->RunBatch(snap, pool, jobs);
+        Check(full.size() == results.size(), "full and rolling result counts");
+        if (full.size() != results.size()) return;
+        for (size_t k = 0; k < results.size(); ++k) {
+            const auto &a = results[k];
+            const auto &b = full[k];
+            const size_t size = size_t(jobs[k].len_x) * jobs[k].len_y;
+            Check(a.status == PairStatus::Ok && b.status == PairStatus::Ok &&
+                  a.q.size() == size && b.q.size() == size &&
+                  a.post.size() == size && b.post.size() == size &&
+                  !std::memcmp(a.q.data(), b.q.data(), size * sizeof(float)) &&
+                  !std::memcmp(a.post.data(), b.post.data(), size * sizeof(float)) &&
+                  !std::memcmp(&a.ea, &b.ea, sizeof(float)),
+                  "rolling matches full-grid bits for pair " + std::to_string(k));
+        }
+    }
 
     for (size_t k = 0; k < jobs.size(); ++k) {
         const PairJob &job = jobs[k];
@@ -414,6 +441,10 @@ void TestBatchPlanner() {
         j.len_y = 100;
         jobs.push_back(j);
     }
+    Check(RollingStateFloats(1, 1000) == 30 && RollingStateFloats(1000, 1) == 30,
+          "rolling scratch tracks the shorter sequence");
+    Check(EstimatePairWorkspaceBytes(256, 512, true) < EstimatePairWorkspaceBytes(256, 512),
+          "dense debug workspace is separate from the rolling estimate");
     const uint64_t per_pair = EstimatePairWorkspaceBytes(100, 100);
     std::vector<PairBatch> batches;
     std::vector<uint32_t> oversize;

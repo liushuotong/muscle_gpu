@@ -124,7 +124,7 @@ public:
             return results;
         }
 
-        if (!m_Ctx.Arena().Reserve(size_t(required), err)) {
+        if (!m_Ctx.Arena().Reserve(size_t(required), size_t(m_Config.device_budget_bytes), err)) {
             for (size_t k = 0; k < jobs.size(); ++k)
                 results.push_back(MakeResult(jobs[k], PairStatus::ResourceError, err));
             return results;
@@ -138,14 +138,17 @@ public:
 
         // ---- host finalization: thresholds, expf, EA (CPU semantics) ----
         results.resize(jobs.size());
+        if (UseCompactPairs())
+            FinalizeBatch(jobs, m_HostQ.data(), m_HostQOffsets,
+                          hmm.min_sparse_score, results, m_Config.host_workers);
         for (size_t k = 0; k < jobs.size(); ++k) {
             PairResult &r = MakeInto(results[k], jobs[k]);
             const size_t cells = size_t(jobs[k].len_x) * size_t(jobs[k].len_y);
-            std::vector<float> post;
-            FinalizePostFromQ(m_HostQ.data() + m_HostQOffsets[k], jobs[k].len_x,
-                              jobs[k].len_y, hmm.min_sparse_score, post);
-            r.ea = ComputeEaFromPost(post.data(), jobs[k].len_x, jobs[k].len_y);
-            r.post.swap(post);
+            if (!UseCompactPairs()) {
+                FinalizePostFromQ(m_HostQ.data() + m_HostQOffsets[k], jobs[k].len_x,
+                                  jobs[k].len_y, hmm.min_sparse_score, r.post);
+                r.ea = ComputeEaFromPost(r.post.data(), jobs[k].len_x, jobs[k].len_y);
+            }
             if (m_Config.verify || m_Config.debug_dump_fb)
                 r.q.assign(m_HostQ.begin() + m_HostQOffsets[k],
                            m_HostQ.begin() + m_HostQOffsets[k] + cells);
@@ -222,16 +225,15 @@ private:
         return r;
     }
 
+    bool UseCompactPairs() const {
+        return m_Config.compact_pairs && !m_Config.debug_dump_fb;
+    }
+
     uint64_t RequiredBytes(const SequencePool &pool,
                            const std::vector<PairJob> &jobs) const {
-        uint64_t bytes = kModelBytes;
-        bytes += pool.bytes.size();
-        bytes += (pool.offsets.size()) * sizeof(uint64_t);
-        bytes += jobs.size() * (4 * sizeof(uint32_t) + 3 * sizeof(uint64_t) +
-                                sizeof(float));
-        for (size_t k = 0; k < jobs.size(); ++k)
-            bytes += EstimatePairWorkspaceBytes(jobs[k].len_x, jobs[k].len_y);
-        bytes += 4096;  // alignment slop
+        uint64_t bytes = BatchOverheadBytes(pool);
+        for (const auto &job : jobs)
+            bytes += EstimatePairWorkspaceBytes(job.len_x, job.len_y, UseCompactPairs());
         return bytes;
     }
 
@@ -267,11 +269,17 @@ private:
         uint64_t float_cursor = 0;
         std::vector<ArenaLayout> layout(n);
         for (size_t k = 0; k < n; ++k) {
-            const uint64_t cells = (uint64_t(jobs[k].len_x) + 1) * (uint64_t(jobs[k].len_y) + 1);
+            const auto &job = jobs[k];
             layout[k].fwd_off = float_cursor;
-            float_cursor += 5 * cells;
-            layout[k].bwd_off = float_cursor;
-            float_cursor += 5 * cells;
+            if (!UseCompactPairs()) {
+                const uint64_t states = 5ull * (uint64_t(job.len_x) + 1) * (uint64_t(job.len_y) + 1);
+                float_cursor += states;
+                layout[k].bwd_off = float_cursor;
+                float_cursor += states;
+            } else {
+                layout[k].bwd_off = float_cursor;
+                float_cursor += RollingStateFloats(job.len_x, job.len_y);
+            }
             layout[k].q_off = float_cursor;
             float_cursor += uint64_t(jobs[k].len_x) * uint64_t(jobs[k].len_y);
         }
@@ -366,6 +374,7 @@ private:
         batch.arena = d_floats;
         batch.z_out = d_z;
         batch.n_jobs = int(n);
+        batch.full_grid = !UseCompactPairs();
 
         cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
         if (!CudaCheck(cudaEventCreate(&ev_start), "cudaEventCreate", err) ||
@@ -378,7 +387,7 @@ private:
         bool ok = LaunchForward(params, batch, kBlockThreads, stream, err);
         if (ok)
             ok = LaunchBackward(params, batch, kBlockThreads, stream, err);
-        if (ok)
+        if (ok && batch.full_grid)
             ok = LaunchPosteriorQ(params, batch, kBlockThreads, stream, err);
 
         cudaEventRecord(ev_stop, stream);

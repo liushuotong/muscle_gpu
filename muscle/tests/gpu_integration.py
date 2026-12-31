@@ -5,7 +5,7 @@ Runs the real binary with -backend gpu under several configurations and compares
 every result with the CPU reference through compare_alignments.py:
   * plain gpu
   * gpu + -gpu_verify (per-pair CPU oracle, failing pairs fall back)
-  * gpu + -gpu_mem_mb 1 (forces a controlled fallback instead of OOM)
+  * gpu + -gpu_mem_mb 1 (a separate long pair forces fallback)
   * gpu + -stage_trace FILE (JSONL must be valid and must not touch the MSA)
 
 Exit codes: 0 = all configurations match, 1 = mismatch, 77 = skipped (no GPU).
@@ -143,6 +143,63 @@ def main():
         print("FAIL: no evidence that the cuda-pair-v1 backend actually ran "
               "(output correctness alone cannot prove a GPU was used)")
         failures += 1
+
+    # 18 distinct proteins give 153 jobs, covering the 128-job boundary,
+    # both sequence orientations, multiple length bins and consistency.
+    # Compare to the unchanged CPU path with the same HMM and random seed.
+    multibatch = os.path.join(args.workdir, "multibatch.fa")
+    residues = "ACDEFGHIKLMNPQRSTVWY"
+    with open(multibatch, "w") as handle:
+        for k, change in enumerate(residues[:18]):
+            seq = residues[:9] + change + residues[10:] + residues[:(k * 7) % 19]
+            handle.write(">seq%d\n%s\n" % (k, seq))
+    outputs = []
+    for backend in ("cpu", "gpu"):
+        out = os.path.join(args.workdir, "multibatch_" + backend + ".afa")
+        log = os.path.join(args.workdir, "multibatch_" + backend + ".log")
+        cmd = [args.muscle, "-align", multibatch, "-output", out, "-backend", backend,
+               "-threads", "2", "-perturb", "1", "-randseed", "1"]
+        if backend == "gpu":
+            cmd.append("-gpu_verify")
+        if run(cmd, log):
+            print("FAIL: multibatch", backend)
+            return 1
+        outputs.append(out)
+    with open(log) as handle:
+        report = handle.read()
+        if ("pairs=153 ok=153 cpu_fallback=0" not in report or
+                "verify_checked=153 verify_failed=0" not in report or
+                "batches=1 " in report):
+            print("FAIL: expected multiple verified CUDA batches")
+            failures += 1
+    with open(outputs[0], "rb") as a, open(outputs[1], "rb") as b:
+        if a.read() != b.read():
+            print("FAIL: multibatch output differs from CPU")
+            failures += 1
+
+    # A small pair fits in one MiB. The longer one exceeds that budget
+    # even with three rolling diagonals. Require an actual, exact fallback.
+    long_input = os.path.join(args.workdir, "budget.fa")
+    with open(long_input, "w") as handle:
+        handle.write(">a\n" + "MKTLA" * 108 + "\n>b\n" + "MKTLV" * 108 + "\n")
+    paths = []
+    for backend in ("cpu", "gpu"):
+        out = os.path.join(args.workdir, "budget_" + backend + ".afa")
+        log = os.path.join(args.workdir, "budget_" + backend + ".log")
+        cmd = [args.muscle, "-align", long_input, "-output", out, "-backend", backend,
+               "-threads", "2", "-gpu_mem_mb", "1"]
+        if run(cmd, log) != 0:
+            print("FAIL: budget regression", backend)
+            return 1
+        paths.append(out)
+    with open(log) as handle:
+        if "cpu_fallback=1" not in handle.read():
+            print("FAIL: one-MiB budget was ignored")
+            failures += 1
+    with open(paths[0], "rb") as a, open(paths[1], "rb") as b:
+        if a.read() != b.read():
+            print("FAIL: resource fallback changed alignment bytes")
+            failures += 1
 
     if failures:
         print("gpu_integration: FAILED (%d)" % failures)

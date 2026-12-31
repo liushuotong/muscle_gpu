@@ -295,11 +295,13 @@ if(MUSCLE_CUDA)
               --input "${CMAKE_CURRENT_SOURCE_DIR}/test_data/fa/BB11001"
               --threads 1 --out "${CMAKE_BINARY_DIR}/super5_backend_tiny")
     set_tests_properties(super5_backend_tiny_gpu PROPERTIES LABELS "gpu" TIMEOUT 120)
+    # The CLI reference uses the default unperturbed HMM. Match it exactly.
     add_test(NAME gpu_integration
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_integration.py"
               --muscle $<TARGET_FILE:muscle>
               --input "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tiny3.fa"
               --reference "${CMAKE_BINARY_DIR}/cli_backend/reference.afa"
+              --seed-args ""
               --workdir "${CMAKE_BINARY_DIR}/gpu_integration")
     set_tests_properties(gpu_integration PROPERTIES
       LABELS "gpu"

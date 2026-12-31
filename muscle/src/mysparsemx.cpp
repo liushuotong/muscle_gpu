@@ -1,6 +1,13 @@
 #include "myutils.h"
 #include "mysparsemx.h"
 
+// Each pair keeps its original support throughout consistency. The
+// standalone CUDA path knows the final size when allocating both copies.
+static bool CompactSparseStorage()
+	{
+	return optset_align && optset_backend && opt_backend == "gpu";
+	}
+
 void MySparseMx::AllocVec(uint Size)
 	{
 	if (Size <= m_MaxVecSize)
@@ -8,7 +15,7 @@ void MySparseMx::AllocVec(uint Size)
 	if (m_MaxVecSize > 0)
 		myfree(m_ValueVec);
 
-	m_MaxVecSize = Size + 256;
+	m_MaxVecSize = CompactSparseStorage() ? Size : Size + 256;
 	asserta(sizeof(float) == 4 && sizeof(uint) == 4);
 	m_ValueVec = myalloc(byte, m_MaxVecSize*8);
 	}
@@ -72,7 +79,7 @@ void MySparseMx::AllocLX(uint LX)
 	if (m_MaxLX > 0)
 		myfree(m_Offsets);
 
-	m_MaxLX = LX + 128;
+	m_MaxLX = CompactSparseStorage() ? LX : LX + 128;
 	m_Offsets = myalloc(uint, m_MaxLX+1);
 #if 0//TRACE
 	Log("%p->AllocLX(%u) newmax %u m_Offsets=%p\n", this, LX, m_MaxLX, m_Offsets);

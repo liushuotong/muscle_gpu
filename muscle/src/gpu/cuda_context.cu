@@ -17,19 +17,27 @@ DeviceArena::DeviceArena()
 
 DeviceArena::~DeviceArena() { Release(); }
 
-bool DeviceArena::Reserve(size_t bytes, std::string &err) {
+bool DeviceArena::Reserve(size_t bytes, size_t budget, std::string &err) {
     err.clear();
     if (bytes <= m_Capacity)
         return true;
-    // Growth is only allowed when nothing is in flight; a bigger region is
-    // allocated first and the old one released after a full synchronize.
+    if (bytes > budget) {
+        err = "pair workspace exceeds arena budget";
+        return false;
+    }
+    // RunBatch is synchronous. No previous result borrows the device
+    // allocation here, so avoid holding two arenas across growth.
     size_t want = m_Capacity ? m_Capacity : (4u << 20);
-    while (want < bytes) {
-        if (want > (size_t(1) << 40)) {
-            want = bytes;
-            break;
-        }
+    while (want < bytes && want <= budget / 2)
         want *= 2;
+    if (want < bytes || want > budget)
+        want = budget;
+    if (m_Base != nullptr) {
+        if (!CudaCheck(cudaFree(m_Base), "free previous pair arena", err))
+            return false;
+        m_Base = nullptr;
+        m_Capacity = 0;
+        m_Used = 0;
     }
     void *base = nullptr;
     cudaError_t status = cudaMalloc(&base, want);
@@ -39,16 +47,6 @@ bool DeviceArena::Reserve(size_t bytes, std::string &err) {
                  cudaGetErrorString(status));
         err = buf;
         return false;
-    }
-    if (m_Base != nullptr) {
-        cudaError_t sync = cudaDeviceSynchronize();
-        if (sync != cudaSuccess) {
-            cudaFree(base);
-            err = std::string("cudaDeviceSynchronize before arena growth failed: ") +
-                  cudaGetErrorString(sync);
-            return false;
-        }
-        cudaFree(m_Base);
     }
     m_Base = base;
     m_Capacity = want;

@@ -166,6 +166,8 @@ struct BackendConfig {
     // Implementation-private additions (do not change documented meanings).
     uint64_t batch_budget_bytes;          // per-batch device budget (<= device_budget)
     uint32_t max_jobs_per_batch;          // scheduling bound
+    unsigned host_workers = 1;
+    bool compact_pairs = false;          // only standalone protein -align on CUDA
     bool debug_dump_fb;                   // debug backends may export F/B copies
 
     BackendConfig()
@@ -178,13 +180,22 @@ struct BackendConfig {
 // Device byte estimate shared by the scheduler and the CUDA backend
 // ---------------------------------------------------------------------------
 
-// v1 prototype workspace per pair: full five-state Forward + full five-state
-// Backward in cell-major layout, plus a row-major q buffer and small metadata.
-inline uint64_t EstimatePairWorkspaceBytes(uint32_t lx, uint32_t ly) {
-    const uint64_t cells = (uint64_t(lx) + 1) * (uint64_t(ly) + 1);
-    const uint64_t fb = 2 * 5 * cells * sizeof(float);   // F + B
-    const uint64_t q = uint64_t(lx) * uint64_t(ly) * sizeof(float);
-    return fb + q + 64;                                  // + per-pair metadata slop
+// Forward and backward reuse the same three anti-diagonals. One dense
+// match plane is overwritten with q. Super5 and debug dumps retain both full grids.
+inline uint64_t RollingStateFloats(uint32_t lx, uint32_t ly) {
+    return 15ull * (1ull + (lx < ly ? lx : ly));
+}
+
+inline uint64_t EstimatePairWorkspaceBytes(uint32_t lx, uint32_t ly, bool compact = false) {
+    const uint64_t states = compact ? RollingStateFloats(lx, ly)
+                                    : 10ull * (uint64_t(lx) + 1) * (uint64_t(ly) + 1);
+    return (states + uint64_t(lx) * ly) * sizeof(float) + 64;
+}
+
+// Constant model, pool offsets and alignment padding shared by a batch.
+inline uint64_t BatchOverheadBytes(const SequencePool &pool) {
+    return (65536ull + 256) * sizeof(float) + pool.bytes.size()
+         + pool.offsets.size() * sizeof(uint64_t) + 4096;
 }
 
 // ---------------------------------------------------------------------------

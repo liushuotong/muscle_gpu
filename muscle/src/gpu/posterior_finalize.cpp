@@ -54,6 +54,27 @@ float ComputeEaFromPost(const float *post, uint32_t lx, uint32_t ly) {
     return score / float(minlen);
 }
 
+void FinalizeBatch(const std::vector<PairJob> &jobs, const float *q,
+                   const std::vector<size_t> &offsets, float threshold,
+                   std::vector<PairResult> &results, unsigned workers) {
+    const int count = int(jobs.size());
+    if (!count) return;
+    const unsigned threads = std::min(workers, unsigned(count));
+#pragma omp parallel num_threads(threads) if(threads > 1)
+    {
+        std::vector<float> rows;
+#pragma omp for schedule(static)
+        for (int k = 0; k < count; ++k) {
+            const auto &job = jobs[k];
+            auto &r = results[k];
+            FinalizePostFromQ(q + offsets[k], job.len_x, job.len_y, threshold, r.post);
+            rows.resize(size_t(job.len_y) + 1); // CalcAlnScoreFlat uses one row
+            const float score = CalcAlnScoreFlat(r.post.data(), job.len_x, job.len_y, rows.data());
+            r.ea = score / float(std::min(job.len_x, job.len_y));
+        }
+    }
+}
+
 bool ComparePairOutputs(const float *q_candidate, const float *q_reference,
                         const float *post_candidate, const float *post_reference,
                         uint32_t lx, uint32_t ly,

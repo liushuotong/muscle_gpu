@@ -55,3 +55,20 @@ For the same48-record input with the default single tree permutation, separate3-
 The first60-record input SHA-256 is `a5b0738a87351909bafb76a8a56d9c1831a4795f816c4bf4f50c62749c02df1b`. Its first CPU8/GPU8 pair took17.64/8.58s but outputs differed, so the speed experiment stopped. No validated acceleration ratio is claimed for this case. Two additional CPU8 diagnostic runs also differed (EACluster membership and output hashes); UClust membership/path hashes agreed. GPU bitwise Post verification passed on all accelerated pairs, with58 cluster PPP commits and UClust/consensus/PProg stages present. See [Super5 limitations](SUPER5.md). The failure is retained in [super5_diagnosis.json](benchmarks/super5_diagnosis.json), including the failed timing pair.
 
 This bounded implementation verification does not establish biological equivalence on all inputs, a repaired original race, structural-reference accuracy, or acceleration of every Super5 stage.
+
+## Balifam protein alignment
+
+The 2026-12-31 comparison used [Balifam100](https://github.com/rcedgar/balifam/tree/f2a46ac425834b4acecce7e0d7cd1439090ffca2/balifam100). Sort the 59 input files by byte size then name and take one-based ranks 1, 6, 11, …, 56. The 12 inputs contain 1,587 proteins, of which 387 have reference rows. We scored upper-case reference blocks with [QScore](https://github.com/rcedgar/qscore) and checked the counts independently. The means below give each family equal weight.
+
+| Tool | Wall seconds, total | Max RSS, MiB | Max GPU, MiB | SP % | TC % |
+|---|---:|---:|---:|---:|---:|
+| Bioconda MUSCLE 5.3 | 340.56 | 557.6 | 0 | 90.60 | 67.92 |
+| CUDA fork 0512711 | 329.65 | 4179.9 | 8396 | 90.60 | 67.92 |
+| Compact CUDA | 54.41 | 530.7 | 332 | 90.60 | 67.92 |
+| FAMSA 2.4.1 | 1.79 | 42.7 | 0 | 86.56 | 60.06 |
+
+[Per-family measurements](benchmarks/balifam100.tsv) include exact residue-pair and column counts. The primary comparison is one timed invocation per tool and family. Separate validation and instrumented repeats were excluded. All 12 compact results matched the earlier CUDA fork byte for byte, with zero CPU fallbacks. Against Bioconda MUSCLE, PF00046 differed in row order and PF02223 differed at two alignment positions in each of four rows. The CPU backend at 0512711 also reproduced the PF02223 GPU result. All three MUSCLE variants had identical SP and TC per family.
+
+Each timed process used the same eight efficiency cores on an i9-14900K with an RTX A5000 and CUDA 13.2. Commands used `-align INPUT -threads 8 -perturb 0 -randseed 1 -perm none -output OUTPUT`, with `-backend gpu` added for the two CUDA builds. FAMSA used `-t 7 INPUT OUTPUT` to leave a core for coordination. An independent BB11005 pilot showed severe oversubscription with eight FAMSA workers on eight pinned cores. Wall time includes process startup and I/O. RSS is GNU time's peak RSS. GPU memory is per-process NVML usage sampled about every 4 ms, including context overhead. CPU checks and compilation used separate cores on the same host. These timings describe this subset and hardware.
+
+Super5 uses a separate path. On PF07679.1000 the original and experimental multi-threaded programs produced different alignments on repeat runs. Both reproduced the single-thread CPU output when limited to one thread. The Super5 scoring and clustering experiments are excluded from the compact path.

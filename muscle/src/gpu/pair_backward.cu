@@ -23,6 +23,7 @@ const unsigned HMM_IY = 2;
 const unsigned HMM_JX = 3;
 const unsigned HMM_JY = 4;
 
+template<bool Full>
 __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch) {
     const int job = blockIdx.x;
     if (job >= batch.n_jobs)
@@ -48,10 +49,11 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
     const float tIM = params.trans[HMM_IX * 5 + HMM_M];
     const float tJM = params.trans[HMM_JX * 5 + HMM_M];
 
-    const uint32_t ly1 = ly + 1;
+    float *match_q = batch.arena + batch.q_off[job];
     const int lx_i = int(lx);
     const int ly_i = int(ly);
 
+    const float z = Full ? 0.0f : batch.z_out[job];
     for (int d = lx_i + ly_i; d >= 0; --d) {
         int lo = d - ly_i;
         if (lo < 0)
@@ -62,7 +64,7 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
 
         for (int i = lo + int(threadIdx.x); i <= hi; i += int(blockDim.x)) {
             const int j = d - i;
-            float *cell = flat + 5 * (size_t(i) * ly1 + size_t(j));
+            float *cell = PairCell<Full>(flat, i, j, lx_i, ly_i);
 
             if (i == lx_i && j == ly_i) {
                 // End-of-alignment: start scores in HMMSTATE enum order.
@@ -76,9 +78,9 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
                 const float emit_y = params.ins[y_seq[j]];
                 const float emit_xy = params.match[unsigned(x_seq[i]) * 256u + unsigned(y_seq[j])];
 
-                const float *diag = flat + 5 * (size_t(i + 1) * ly1 + size_t(j + 1));
-                const float *up = flat + 5 * (size_t(i + 1) * ly1 + size_t(j));
-                const float *left = flat + 5 * (size_t(i) * ly1 + size_t(j + 1));
+                const float *diag = PairCell<Full>(flat, i + 1, j + 1, lx_i, ly_i);
+                const float *up = PairCell<Full>(flat, i + 1, j, lx_i, ly_i);
+                const float *left = PairCell<Full>(flat, i, j + 1, lx_i, ly_i);
 
                 const float next_m = diag[HMM_M] + emit_xy;
                 const float next_ix = up[HMM_IX] + emit_x;
@@ -124,7 +126,7 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
                 // Right edge: j == Ly, only the X insertion chain continues.
                 const float emit_x = params.ins[x_seq[i]];
                 if (i > 0) {
-                    const float *up = flat + 5 * (size_t(i + 1) * ly1 + size_t(j));
+                    const float *up = PairCell<Full>(flat, i + 1, j, lx_i, ly_i);
                     const float next_ix = up[HMM_IX] + emit_x;
                     const float next_jx = up[HMM_JX] + emit_x;
                     const float m_ix = tMI + next_ix;
@@ -145,7 +147,7 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
                 // Bottom edge: i == Lx, only the Y insertion chain continues.
                 const float emit_y = params.ins[y_seq[j]];
                 if (j > 0) {
-                    const float *left = flat + 5 * (size_t(i) * ly1 + size_t(j + 1));
+                    const float *left = PairCell<Full>(flat, i, j + 1, lx_i, ly_i);
                     const float next_iy = left[HMM_IY] + emit_y;
                     const float next_jy = left[HMM_JY] + emit_y;
                     const float m_iy = tMI + next_iy;
@@ -161,6 +163,11 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
                 cell[HMM_IX] = log_zero;
                 cell[HMM_JX] = log_zero;
             }
+            // No subsequent cell needs this forward match score.
+            if (!Full && i && j) {
+                const size_t k = size_t(i - 1) * ly + (j - 1);
+                match_q[k] = match_q[k] + cell[HMM_M] - z;
+            }
         }
         __syncthreads();
     }
@@ -175,7 +182,10 @@ bool LaunchBackward(const DevicePairParams &params, const DeviceBatch &batch,
         return true;
     if (block_threads <= 0)
         block_threads = 128;
-    KernelBackward<<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
+    if (batch.full_grid)
+        KernelBackward<true><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
+    else
+        KernelBackward<false><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
     return CudaCheck(cudaGetLastError(), "KernelBackward launch", err);
 }
 

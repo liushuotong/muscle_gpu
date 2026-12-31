@@ -18,7 +18,7 @@ public:
     DeviceArena();
     ~DeviceArena();
 
-    bool Reserve(size_t bytes, std::string &err);  // grow if needed; keeps data
+    bool Reserve(size_t bytes, size_t budget, std::string &err);  // discard old scratch when growing
     void Release();
     void Reset();  // rewind the bump pointer; no free
     void *Alloc(size_t bytes, size_t align = 256);
