@@ -47,6 +47,11 @@ void PlanPairBatches(const std::vector<PairJob> &jobs, uint64_t budget_bytes,
     std::vector<uint32_t> by_bin(jobs.size());
     for (auto i : order) by_bin[counts[bins[i]]++] = i;
 
+    // Compact batches have a dense host fallback when sparse selection
+    // overflows. Bound its working set independently of the VRAM limit.
+    // A single large pair can still use the full device budget.
+    const uint64_t target = compact ? std::min<uint64_t>(budget_bytes, 64ull << 20)
+                                    : budget_bytes;
     PairBatch current;
     for (const uint32_t job_index : by_bin) {
         const PairJob &job = jobs[job_index];
@@ -56,7 +61,7 @@ void PlanPairBatches(const std::vector<PairJob> &jobs, uint64_t budget_bytes,
             continue;
         }
         if (!current.job_indices.empty() &&
-            (current.device_bytes + pair_bytes > budget_bytes ||
+            (current.device_bytes >= target || pair_bytes > target - current.device_bytes ||
              (max_jobs_per_batch != 0 &&
               current.job_indices.size() >= max_jobs_per_batch))) {
             batches.push_back(current);

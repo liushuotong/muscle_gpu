@@ -28,7 +28,8 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
     const uint32_t ly = batch.len_y[job];
     const uint8_t *x_seq = batch.pool_bytes + batch.pool_offsets[batch.seq_x[job]];
     const uint8_t *y_seq = batch.pool_bytes + batch.pool_offsets[batch.seq_y[job]];
-    float *flat = batch.arena + batch.fwd_off[job];
+    extern __shared__ float rolling[];
+    float *flat = !Full && batch.shared_bytes ? rolling : batch.arena + batch.fwd_off[job];
 
     const float log_zero = params.log_zero;
     const float tSM = params.start[HMM_M];
@@ -147,7 +148,7 @@ __global__ void KernelForward(const DevicePairParams params, DeviceBatch batch) 
             if (!Full && i && j)
                 match_q[size_t(i - 1) * ly + (j - 1)] = cell[HMM_M];
         }
-        __syncthreads();
+        SyncPairDiagonal();
     }
     // The backward terminal cell is fixed. Preserve the exact serial
     // summation order used by KernelPosteriorQ before recycling the grid.
@@ -173,7 +174,7 @@ bool LaunchForward(const DevicePairParams &params, const DeviceBatch &batch,
     if (batch.full_grid)
         KernelForward<true><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
     else
-        KernelForward<false><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
+        KernelForward<false><<<batch.n_jobs, unsigned(block_threads), batch.shared_bytes, stream>>>(params, batch);
     return CudaCheck(cudaGetLastError(), "KernelForward launch", err);
 }
 

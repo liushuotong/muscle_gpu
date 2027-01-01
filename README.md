@@ -5,15 +5,20 @@ This independent GPLv3 fork of [Robert C. Edgar's MUSCLE](https://github.com/rce
 keeps the MUSCLE command line and output formats. The main optimizations target
 protein `-align`. Super5 uses a separate hybrid implementation.
 
-## Project status · 2027-01-01
+## Project status · 2027-01-02
 
 **Implemented.** Protein `-align` supports AVX2 with a scalar fallback, CUDA
 Pair-HMM and consistency kernels, sparse expected-accuracy scoring and
-parallel CPU profile alignment. Both executables build without CUDA.
+parallel CPU profile alignment. The latest changes reuse profile buffers,
+size CUDA batches by workspace demand and keep short Pair-HMM diagonals
+in shared memory. Both executables build without CUDA.
 
-**Verified.** [Build tests](docs/FRONTEND_VALIDATION.md) passed on Apple
-Silicon and Linux x86-64 (9/9 each), and on an RTX A5000 (14/14).
-On [104 Balifam1000 inputs](docs/BENCHMARKS.md#balifam1000-validation),
+**Verified.** The current [build tests](docs/FRONTEND_VALIDATION.md) passed
+on Apple Silicon (9/9) and Ubuntu with an RTX A5000 (14/14). The January 2
+changes are awaiting a full Balifam comparison.
+
+**Earlier measurements.** In the January 1 benchmark of `9c277ac`
+on [104 Balifam1000 inputs](docs/BENCHMARKS.md#balifam1000-validation),
 both backends reproduced the previous fork (`0ddaf64`) byte for byte. Against
 Bioconda MUSCLE 5.3, 95 inputs had identical aligned rows after matching
 sequence IDs. SP and TC agreed to one decimal place on 103 inputs.

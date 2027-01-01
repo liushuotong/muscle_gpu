@@ -201,6 +201,32 @@ def main():
                 print("FAIL: consistency output differs", iters)
                 failures += 1
 
+    # Exercise both sides of the single-warp, two-warp and shared-memory
+    # cutoffs. Keep each width in its own launch, in both orientations.
+    for width in (31, 32, 63, 64, 255, 256):
+        stem = os.path.join(args.workdir, "rolling_%d" % width)
+        seq = (residues * 16)[:width]
+        with open(stem + ".fa", "w") as handle:
+            handle.write(">a\n%s\n>b\n%s\n>c\n%s\n" %
+                         (seq, seq + "GAK", seq[1:] + "W"))
+        for backend in ("cpu", "gpu"):
+            cmd = [args.muscle, "-align", stem + ".fa", "-output", stem + backend + ".afa",
+                   "-backend", backend, "-threads", "2", "-refineiters", "5"]
+            if backend == "gpu":
+                cmd.append("-gpu_verify")
+            if run(cmd, stem + backend + ".log"):
+                print("FAIL: rolling-state width", width, backend)
+                return 1
+        with open(stem + "gpu.log") as handle:
+            report = handle.read()
+        if "verify_checked=3 verify_failed=0" not in report or "cpu_fallback=0" not in report:
+            print("FAIL: missing verified CUDA pairs at width", width)
+            failures += 1
+        with open(stem + "cpu.afa", "rb") as a, open(stem + "gpu.afa", "rb") as b:
+            if a.read() != b.read():
+                print("FAIL: rolling-state output at width", width)
+                failures += 1
+
     # Each pair fits in 1 MiB. Their combined graph exceeds it.
     bounded = os.path.join(args.workdir, "bounded.fa")
     with open(bounded, "w") as handle:

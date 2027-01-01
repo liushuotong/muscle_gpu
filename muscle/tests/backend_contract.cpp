@@ -466,6 +466,22 @@ void TestBatchPlanner() {
     Check(tiny_batches.empty() && tiny_oversize.size() == 6,
           "pairs larger than the budget are reported as oversize, never truncated");
 
+    // A soft working-set target must not force a pair that fits the
+    // configured device budget onto the CPU, or admit another job with it.
+    auto varied = jobs;
+    varied.resize(3);
+    varied[1].len_x = varied[1].len_y = 4096;
+    const uint64_t limit = 128ull << 20;
+    PlanPairBatches(varied, limit, 1024, batches, oversize, true);
+    Check(oversize.empty() && batches.size() == 2 &&
+              batches[0].job_indices.size() == 2 &&
+              batches[1].job_indices.size() == 1 && batches[1].job_indices[0] == 1,
+          "a compact pair above the staging target still runs alone");
+    varied[0].len_x = varied[0].len_y = 4096;
+    PlanPairBatches(varied, limit, 1024, batches, oversize, true);
+    Check(oversize.empty() && batches.size() == 3,
+          "separate compact jobs above the staging target");
+
     Check(LengthBin(0) == 0 && LengthBin(1) == 0 && LengthBin(2) == 1 &&
               LengthBin(3) == 2 && LengthBin(4) == 2 && LengthBin(1024) == 10,
           "ceil_log2 length bins");

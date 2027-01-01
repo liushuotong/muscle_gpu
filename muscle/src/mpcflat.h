@@ -43,6 +43,17 @@ public:
 	vector<uint> m_JoinIndexes1;
 	vector<uint> m_JoinIndexes2;
 
+	// Progressive joins and refinement reuse one workspace per alignment.
+	// Position maps are indexed by the original unique sequence number.
+	struct ProfileWorkspace
+		{
+		vector<float> post, rows;
+		vector<char> traceback;
+		vector<vector<uint>> columns;
+		vector<uint> xs, ys;
+		};
+	ProfileWorkspace m_Profile;
+
 // Per-pair
 	vector<MySparseMx *> m_SparsePosts1;
 	vector<MySparseMx *> m_SparsePosts2;
@@ -106,6 +117,9 @@ public:
 	};
 
 float *AllocFB(uint LX, uint LY);
+uint64 GetPostSize(uint LX, uint LY);
+uint64 GetDPRowsSize(uint LX, uint LY);
+uint64 GetTBSize(uint LX, uint LY);
 float *AllocPost(uint LX, uint LY);
 float *AllocDPRows(uint LX, uint LY);
 char *AllocTB(uint LX, uint LY);

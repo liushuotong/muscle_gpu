@@ -1,5 +1,17 @@
 # Build and frontend verification
 
+## Profile workspace reuse and CUDA batching · 2027-01-02
+
+The CPU-only build passed 9/9 CTest cases on Apple Silicon. The Ubuntu
+build with GCC 14.3, CUDA 13.2 and an RTX A5000 passed 14/14. The CUDA
+integration test checks shorter sequence lengths of 31, 32, 63, 64, 255
+and 256 in separate inputs, with CPU and CUDA byte comparisons and
+per-pair verification. The scheduler tests cover single pairs above the
+64 MiB staging target that still fit the device budget.
+
+The Balifam timing and accuracy tables in the README cover earlier code.
+The full comparison for these changes is pending.
+
 ## Protein alignment build · 2027-01-01
 
 | Host | Build | CTest |

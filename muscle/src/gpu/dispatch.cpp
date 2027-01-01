@@ -357,7 +357,10 @@ bool RunPairBackendPosteriors(MPCFlat &msa, std::string &reason) {
         const uint64_t overhead = BatchOverheadBytes(pool);
         bcfg.batch_budget_bytes = (budget > overhead) ? budget - overhead : 0;
         if (bcfg.compact_pairs) {
-            bcfg.max_jobs_per_batch = 128;
+            // The ordinary path transfers sparse Q. Verification also retains
+            // dense reference planes, so keep its smaller job limit.
+            if (bcfg.verify)
+                bcfg.max_jobs_per_batch = 128;
             bcfg.host_workers = GetRequestedThreadCount();
         }
         bcfg.pinned_budget_bytes = std::min<uint64_t>(budget / 8, 1024 * MIB);

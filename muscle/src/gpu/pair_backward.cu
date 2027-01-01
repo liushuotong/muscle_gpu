@@ -33,7 +33,8 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
     const uint32_t ly = batch.len_y[job];
     const uint8_t *x_seq = batch.pool_bytes + batch.pool_offsets[batch.seq_x[job]];
     const uint8_t *y_seq = batch.pool_bytes + batch.pool_offsets[batch.seq_y[job]];
-    float *flat = batch.arena + batch.bwd_off[job];
+    extern __shared__ float rolling[];
+    float *flat = !Full && batch.shared_bytes ? rolling : batch.arena + batch.bwd_off[job];
 
     const float log_zero = params.log_zero;
     const float tSM = params.start[HMM_M];
@@ -169,7 +170,7 @@ __global__ void KernelBackward(const DevicePairParams params, DeviceBatch batch)
                 match_q[k] = match_q[k] + cell[HMM_M] - z;
             }
         }
-        __syncthreads();
+        SyncPairDiagonal();
     }
 }
 
@@ -185,7 +186,7 @@ bool LaunchBackward(const DevicePairParams &params, const DeviceBatch &batch,
     if (batch.full_grid)
         KernelBackward<true><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
     else
-        KernelBackward<false><<<batch.n_jobs, unsigned(block_threads), 0, stream>>>(params, batch);
+        KernelBackward<false><<<batch.n_jobs, unsigned(block_threads), batch.shared_bytes, stream>>>(params, batch);
     return CudaCheck(cudaGetLastError(), "KernelBackward launch", err);
 }
 

@@ -311,6 +311,15 @@ private:
             return false;
         }
 
+        // The rolling state is private to a CTA. Use at most 15 KiB of
+        // shared memory for three diagonals of five states each. Both
+        // passes use the same layout, with only M/Q needing to persist.
+        uint32_t shorter = 0;
+        for (const auto &job : jobs)
+            shorter = std::max(shorter, std::min(job.len_x, job.len_y));
+        const unsigned shared_bytes = UseCompactPairs() && shorter < 256
+            ? unsigned(RollingStateFloats(shorter, shorter) * sizeof(float)) : 0;
+
         // Per-job F/B/q regions (float element offsets inside one float region).
         uint64_t float_cursor = 0;
         std::vector<ArenaLayout> layout(n);
@@ -324,7 +333,8 @@ private:
                 float_cursor += states;
             } else {
                 layout[k].bwd_off = float_cursor;
-                float_cursor += RollingStateFloats(job.len_x, job.len_y);
+                if (!shared_bytes)
+                    float_cursor += RollingStateFloats(job.len_x, job.len_y);
             }
         }
         // The contiguous q region also allows one transfer for dense data.
@@ -428,6 +438,7 @@ private:
         batch.z_out = d_z;
         batch.n_jobs = int(n);
         batch.full_grid = !UseCompactPairs();
+        batch.shared_bytes = shared_bytes;
 
         const bool trace = StageTrace::Instance().IsOpen();
         cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
@@ -439,9 +450,8 @@ private:
             }
             cudaEventRecord(ev_start, stream);
         }
-        const int threads = std::all_of(jobs.begin(), jobs.end(), [](const PairJob &j) {
-            return std::min(j.len_x, j.len_y) < 32;
-        }) ? 32 : kBlockThreads;
+        const int threads = shorter < 32 ? 32 :
+                            (shared_bytes && shorter < 64 ? 64 : kBlockThreads);
         bool ok = LaunchForward(params, batch, threads, stream, err);
         if (ok)
             ok = LaunchBackward(params, batch, threads, stream, err);

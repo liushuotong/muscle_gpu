@@ -525,6 +525,7 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 	muscle_gpu::StageTrace::Scope trace("profile.refinement", "cpu");
 	Refine();
 	}
+	m_Profile = ProfileWorkspace{};
 	asserta(m_MSA != 0);
 	SortMSA();
 

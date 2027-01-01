@@ -34,7 +34,16 @@ struct DeviceBatch {
     float *z_out;                   // per job, total probability Z
     int n_jobs;
     bool full_grid;
+    unsigned shared_bytes; // per CTA, zero selects the arena
 };
+
+// All lanes, including idle lanes at the edges, reach the same barrier.
+__device__ __forceinline__ void SyncPairDiagonal() {
+    if (blockDim.x == 32)
+        __syncwarp();
+    else
+        __syncthreads();
+}
 
 // Use the shorter coordinate as a collision-free lane index on each
 // diagonal. Keep d, d-1 and d-2 distinct, including boundary cells.

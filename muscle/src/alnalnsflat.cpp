@@ -1,8 +1,18 @@
 #include "muscle.h"
 #include "mpcflat.h"
 
-float CalcAlnFlat(const float *Post, uint LX, uint LY,
-  float *DPRows, char *TB, string &Path);
+// All active cells are overwritten before use. Discard the old contents
+// on growth so that even a large traceback matrix need not be copied.
+template<class T>
+static T *ProfileBuffer(vector<T> &buf, size_t count)
+	{
+	if (buf.size() < count)
+		{
+		buf.clear();
+		buf.resize(count);
+		}
+	return buf.data();
+	}
 
 MultiSequence *MPCFlat::AlignAlns(const MultiSequence &MSA1,
   const MultiSequence &MSA2, float *ptrScore)
@@ -19,19 +29,26 @@ MultiSequence *MPCFlat::AlignAlns(const MultiSequence &MSA1,
 	if (SIZE(m_Weights) != SeqCount)
 		m_Weights.assign(SeqCount, 1.0f);
 
-	float *Post = AllocPost(ColCount1, ColCount2);
+	const bool reuse = UseExactProteinPath();
+	float *Post = reuse ? ProfileBuffer(m_Profile.post, GetPostSize(ColCount1, ColCount2))
+	  : AllocPost(ColCount1, ColCount2);
 	BuildPost(MSA1, MSA2, Post);
 
-	float *DPRows = AllocDPRows(ColCount1, ColCount2);
-	char *TB = AllocTB(ColCount1, ColCount2);
+	float *DPRows = reuse ? ProfileBuffer(m_Profile.rows, GetDPRowsSize(ColCount1, ColCount2))
+	  : AllocDPRows(ColCount1, ColCount2);
+	char *TB = reuse ? ProfileBuffer(m_Profile.traceback, GetTBSize(ColCount1, ColCount2))
+	  : AllocTB(ColCount1, ColCount2);
 
 	string Path;
 	float Score = CalcAlnFlat(Post, ColCount1, ColCount2, DPRows, TB, Path);
 	if (ptrScore != 0)
 		*ptrScore = Score;
-	myfree(Post);
-	myfree(DPRows);
-	myfree(TB);
+	if (!reuse)
+		{
+		myfree(Post);
+		myfree(DPRows);
+		myfree(TB);
+		}
 
 	MultiSequence *result = new MultiSequence();
 	for (uint SeqIndex1 = 0; SeqIndex1 < SeqCount1; ++SeqIndex1)
